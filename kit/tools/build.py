@@ -608,14 +608,16 @@ def check_catalog_glyphs(font_dir, catalogs):
             raise ValueError(f'{language} catalog needs glyphs missing from the packaged atlases: {glyphs}')
 
 
-def build(app_id, language='en', preview_only=False):
+def build(app_id, language='ru', preview_only=False):
     language = normalize_language(language)
     if not preview_only and not all(os.path.isfile(os.path.join(SDK, name)) for name in ('index.js', 'package.json')):
         raise SystemExit('BMW oap-sdk is missing. Extract it from your own head unit with kit/tools/extract_sdk.js, '
                          'or use --preview-only for an offline preview (no installable package).')
     adir = os.path.join(APPS, app_id)
     spec = json.load(open(os.path.join(adir, 'app.json'), encoding='utf-8'))
+    raw_ver = spec['version']
     spec = localize_spec(spec, language)
+    spec['version'] = raw_ver
     hmi_locales = discover_hmi_locales() if language == 'en' else {}
     spec.setdefault('id', app_id)
     ver = spec['version']
@@ -884,7 +886,7 @@ def gz_header_free(path):
 def main():
     import argparse
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--language', type=normalize_language, choices=languages(), default='en',
+    parser.add_argument('--language', type=normalize_language, choices=languages(), default='ru',
                         help='UI language; Korean also accepts ko-KR, ko-kr and ko_KR, Spanish es-ES and es_ES')
     parser.add_argument('--preview-only', action='store_true', help='stage an offline preview without BMW SDK or installable archives')
     parser.add_argument('apps', nargs='*')
