@@ -8,7 +8,7 @@
  *   Animations     Solid, Breathing, Rainbow, Smooth fade, Colour wave, how fast, shown moving on the car picture;
  *                  Turn signal glow (that side's door lines blink green with it), Open door red (its line blinking) and
  *                  Hazard red (every light pulses red while the hazards are on), each off until switched on
- *   Driving modes  for each driving mode the car has: Choose colour (the Colour and Animations tabs change that mode's
+ *   Driving modes  for each driving mode the car has (Sport Plus and Sport Individual once the car has sent them): Choose colour (the Colour and Animations tabs change that mode's
  *                  look until Done), the animation button stepping through them, or Original colour (BMW's); with
  *                  nothing chosen, the Colour tab's colour; welcome sweep, Sport pulse, Redline's shift flash
  *   Favourites     six saved looks: tap to put one on
@@ -43,7 +43,8 @@ const S = require('./scenes');
 
 const W = 1600, H = 520;
 const TABS = ['Colour', 'Animations', 'Driving modes', 'Favourites'];
-const MODE_NAMES = { sport: 'Sport', comfort: 'Comfort', eco: 'Eco Pro', adaptive: 'Adaptive', hybrid: 'Hybrid', electric: 'Electric' };
+const MODE_NAMES = { sport: 'Sport', comfort: 'Comfort', eco: 'Eco Pro', adaptive: 'Adaptive', hybrid: 'Hybrid', electric: 'Electric',
+    sportPlus: 'Sport Plus', sportInd: 'Sport Individual' };
 const QUICK = [['Red', [255, 0, 0]], ['Orange', [255, 100, 0]], ['Amber', [255, 170, 0]], ['Yellow', [255, 235, 0]], ['Green', [0, 255, 60]],
     ['Cyan', [0, 230, 255]], ['Blue', [0, 70, 255]], ['Violet', [120, 60, 255]], ['Pink', [255, 40, 170]], ['White', [255, 255, 255]]];
 const RING = { cx: 290, cy: 288, R: 186, r: 136 }, DIAL = { cx: 655, cy: 400, R: 54, r: 43 };
@@ -62,7 +63,21 @@ const TURN = { DAUERBLINKEN_LINKS: 'left', TIPPBLINKEN_LINKS: 'left', DAUERBLINK
     FAS_RICHTUNGSBLINKEN_LOWPRIO_RECHTS: 'right', FAS_RICHTUNGSBLINKEN_MIDPRIO_RECHTS: 'right', FAS_RICHTUNGSBLINKEN_HIGHPRIO_RECHTS: 'right' };
 const TURN_NO = { 1: 'both', 6: 'both', 7: 'left', 8: 'right', 9: 'left', 10: 'right', 12: 'both', 13: 'both', 16: 'both', 18: 'left', 19: 'right',
     20: 'left', 21: 'right', 22: 'left', 23: 'right', 24: 'both', 25: 'both' };
-const turnOf = (v) => { const x = v && typeof v === 'object' ? v.activeFunctionIndicateDirection : v; return (typeof x === 'number' ? TURN_NO[x] : TURN[x]) || null; };
+/* A name the catalog doesn't have: some head units give these names shortened (#330, a G80 on iDrive 8: "RECHTS",
+ * "DAUERBLINKEN", "WARNBLINKEN", "BLINKEN"): the hazards by WARN / CRASH, the side from the stalk's own field
+ * (controlIndicateDirection: TIPP_ / DAUER_BLINKEN_LINKS_EIN 1 / 3, ..._RECHTS_EIN 2 / 4, BEIDSEITIGES_BLINKEN_EIN 8),
+ * else from the name; BLINKEN (BLINKEN_AUS), the lock and alarm flashes and the rest are none. */
+const CONTROL_NO = { 1: 'left', 3: 'left', 2: 'right', 4: 'right', 8: 'both' };
+const sideOf = (s) => (/BEIDSEITIG/.test(s) ? 'both' : /RECH/.test(s) ? 'right' : /(^|_)LINK/.test(s) ? 'left' : null);   // (BLINKEN has LINK in it)
+function turnByName(v, x) {
+    // (off, and the lock, alarm, announcement and reversing flashes: none)
+    if (typeof x !== 'string' || /AUS$|^BLINKEN$|ANKUEND|QUITT|DWA|REVERS|UEBERFALL/.test(x)) return null;
+    if (/WARN|CRASH/.test(x)) return 'both';
+    const c = v && typeof v === 'object' ? v.controlIndicateDirection : undefined;
+    const byStalk = typeof c === 'number' ? CONTROL_NO[c] || null : typeof c === 'string' ? sideOf(c) : null;
+    return byStalk || (/BLINKEN|RECH|LINK/.test(x) ? sideOf(x) : null);
+}
+const turnOf = (v) => { const x = v && typeof v === 'object' ? v.activeFunctionIndicateDirection : v; return (typeof x === 'number' ? TURN_NO[x] : TURN[x]) || turnByName(v, x); };
 /* The doors (DoorsWindowsRoofMirrors.CentralLockingSystemAndPanelStatus): each door's switch, open = 1 or ..._OFFEN. */
 const DOOR_FIELDS = { statusDoorSwitchDRD: 'driver front', statusDoorSwitchPSD: 'passenger front', statusDoorSwitchDRDR: 'driver rear',
     statusDoorSwitchPSDR: 'passenger rear' };
@@ -108,24 +123,34 @@ async function background(bg) {
     // light reads that failed (busy or silent) READ_FAILS times in a row: the body module's write is tried first and the
     // reads are left out, as they hang it on some cars (#197, lights.js "Blind")
     const READ_FAILS = 3;
-    const lights = new Lights({ diag, log, known: settings.get('lightsKnown'), writeFirst: (Number(settings.get('lightsReadFails')) || 0) >= READ_FAILS });
+    // keepColour (no button yet, true in settings.json): breathing in two colours as one brightness write a bus, the
+    // colour bytes FF ("no change"); not shown on a car yet, an FF taken as 255 would show white (lin.js brightFrame)
+    const lights = new Lights({ diag, log, known: settings.get('lightsKnown'), writeFirst: (Number(settings.get('lightsReadFails')) || 0) >= READ_FAILS,
+        keepColour: settings.get('keepColour') === true });
+    if (lights.keepColour) log.info('lights: keepColour on: breathing in two colours sets the brightness alone (FF colour bytes)');
     const control = new Control({ settings, lights, ambient, log });
     control.start();
     // with the lights answering, the driving modes' looks replace BMW's colours by mode (ambient.js)
     lights.on('change', () => { ambient.slotsOff = lights.lights.length > 0; });
     lights.on('found', (l) => settings.set('lightsKnown', l));
     // lights that did not answer: asked again every 2 min while the car is in use (parked and left: the car sleeps)
-    const again = () => setTimeout(() => { if (control._away) again(); else find(); }, 120000);
+    let retry;
+    const again = () => {
+        clearTimeout(retry);
+        retry = setTimeout(() => { if (control._away) again(); else find(); }, 120000);
+    };
     const counted = (l) => {
         const n = Number(settings.get('lightsReadFails')) || 0;
-        if (l.length && !lights.blind) { if (n) settings.set('lightsReadFails', 0); }
+        if (l.length && !lights.blind && !lights.readFail) { if (n) settings.set('lightsReadFails', 0); }
         else if (!l.length && lights.readFail && !control._away) {
             settings.set('lightsReadFails', n + 1);
             if (n + 1 >= READ_FAILS && !lights.writeFirst) { lights.writeFirst = true; log.info('lights: the reads failed ' + (n + 1) + ' times: the write is tried first from now'); }
         }
+        clearTimeout(retry);
+        if (!l.length || lights.retryProbe) again();
         return l;
     };
-    const find = () => lights.find().then(counted).then((l) => { if (!l.length) again(); }, (e) => { log.warn('lights: ' + e); again(); });
+    const find = () => lights.find().then(counted, (e) => { log.warn('lights: ' + e); again(); });
     setTimeout(find, lights.lights.length ? FIND_LATER_MS : 0);
     // a light read as faulty at the search may only have been off (IterioDev's Comfort 0.6.5: an M8's footwells read
     // "faulty" with the car off and clean later): read once more FAULT_RECHECK_MS after our colour is on, once a start
@@ -188,8 +213,17 @@ async function background(bg) {
     }, 30000);
     // the turn signals: that side's door lines blink green; an open door: its line red (settings turnGlow, doorRed, both off
     // until switched on)
-    signals.watch('de.bmw.body.Light', '1', { StatusFunctionsIndicators: (v) => control.turn(turnOf(v)) }, log)
-        .catch((e) => log.warn('turn signals: ' + (e && e.message || e)));
+    // each value the car sends logged once (#330: why a glow doesn't come on), with the settings that show it
+    const turnSeen = [];
+    signals.watch('de.bmw.body.Light', '1', { StatusFunctionsIndicators: (v) => {
+        const raw = v && typeof v === 'object' ? [v.controlIndicateDirection, v.activeFunctionIndicateDirection] : v, side = turnOf(v);
+        if (turnSeen.length < 16 && turnSeen.indexOf(String(raw)) < 0) {
+            turnSeen.push(String(raw));
+            log.info('turn signals: the car sends ' + JSON.stringify(raw) + ' -> ' + (side || 'none')
+                + ' (Turn signal glow ' + (settings.get('turnGlow') === true ? 'on' : 'off') + ', Hazard red ' + (settings.get('hazardRed') === true ? 'on' : 'off') + ')');
+        }
+        control.turn(side);
+    } }, log).then((r) => { if (r && r.error) log.warn('turn signals: ' + r.error); }, (e) => log.warn('turn signals: ' + (e && e.message || e)));
     signals.watch('de.bmw.body.DoorsWindowsRoofMirrors', '1', { CentralLockingSystemAndPanelStatus: (v) => control.doors(doorsOf(v)) }, log)
         .catch((e) => log.warn('doors: ' + (e && e.message || e)));
     settings.onChange((key) => {
@@ -485,14 +519,18 @@ mgu.run({
 
         function drawModes(cv, t) {
             G.panel(cv, t, 24, 44, 1552, 468, 'By driving mode');
-            const mine = control.look(), cur = ambient.mode();
-            ambient.modes().forEach((m, i) => {
-                const y = 92 + i * 72, ml = control.modeLook(m);
-                if (m === cur) cv.roundRect(40, y - 6, 1520, 62, 10, withAlpha(t.accent, 0.14));
-                cv.text(MODE_NAMES[m], 60, y + 34, 28, t.text, { font: 'bold' });
-                const orig = control.modeOriginal(m);
-                if (ml) { cv.roundRect(250, y + 6, 38, 38, 9, ml.upper.rgb); cv.text(nearest(ml.upper.rgb) + (ml.kind !== 'solid' ? ', ' + S.NAMES[ml.kind] : ''), 304, y + 33, 22, t.text); }
-                else cv.text(orig ? 'BMW\'s original colour' : 'The Colour tab\'s colour', 250, y + 33, 22, t.dim);
+            const mine = control.look(), vr = ambient.variant ? ambient.variant() : null;
+            // the row in use: Sport's kind (Sport Plus, Sport Individual) when it has a look of its own, else the mode's
+            const cur = vr && (control.modeLook(vr) || control.modeOriginal(vr)) ? vr : ambient.mode();
+            const rows = ambient.modes(), step = rows.length <= 4 ? 72 : Math.floor(316 / rows.length);
+            rows.forEach((m, i) => {
+                const y = 92 + i * step, ml = control.modeLook(m);
+                if (m === cur) cv.roundRect(40, y - (step < 72 ? 1 : 6), 1520, step < 72 ? step - 2 : 62, 10, withAlpha(t.accent, 0.14));
+                const name = m === 'sportPlus' && ambient.settings && ambient.settings.get('carKind') === 'hybrid' ? 'Sport Plus / XtraBoost' : MODE_NAMES[m];
+                cv.text(name, 60, y + 34, name.length > 18 ? 22 : 28, t.text, { font: 'bold' });
+                const orig = control.modeOriginal(m), sub = m === 'sportPlus' || m === 'sportInd';
+                if (ml) { cv.roundRect(320, y + 6, 38, 38, 9, ml.upper.rgb); cv.text(nearest(ml.upper.rgb) + (ml.kind !== 'solid' ? ', ' + S.NAMES[ml.kind] : ''), 374, y + 33, 22, t.text); }
+                else cv.text(orig ? 'BMW\'s original colour' : sub ? 'Sport\'s colour' : 'The Colour tab\'s colour', 320, y + 33, 22, t.dim);
                 // any colour: the Colour and Animations tabs change this mode's look
                 G.button(cv, t, 760, y + 1, 250, 48, 'Choose colour', () => { editing = m; page = 0; return redraw(); }, { primary: !!ml, key: m + '-any' });
                 // the animation, one tap each: Solid, Breathing, Rainbow, Smooth fade, Colour wave
@@ -503,7 +541,8 @@ mgu.run({
                 G.button(cv, t, 1292, y + 1, 250, 48, 'Original colour', () => { control.setModeLook(m, orig ? null : 'original'); return redraw(); },
                     { primary: orig, key: m + '-orig' });
             });
-            cv.text('Nothing chosen: the Colour tab\'s colour. Tap Original colour again to undo it.', 60, 412, 18, t.dim);
+            const subRows = rows.filter((m) => m === 'sportPlus' || m === 'sportInd').map((m) => MODE_NAMES[m]).join(' and ');
+            cv.text('Nothing chosen: the Colour tab\'s colour' + (subRows ? ' (' + subRows + ': Sport\'s)' : '') + '. Tap Original colour again to undo it.', 60, step < 72 ? 422 : 412, 18, t.dim);
             const tog = (key, label, x) => x + 16 + G.button(cv, t, x, 440, 0, 48, label, () => { settings.set(key, !settings.get(key)); return redraw(); },
                 { primary: ON_BY_DEFAULT.indexOf(key) >= 0 ? settings.get(key) !== false : !!settings.get(key), key: 'tog-' + key });
             let x = 60;

@@ -20,6 +20,10 @@
  * on a car), Auto Hold from
  * VehicleStabilizationManagement.StandStillFunction statusAutoH (each new raw value logged once: not yet seen on
  * a car). Black is see-through on the glass.
+ * The blind spot warnings (#331, setting "hudIndBlind"): a slim bar outside each arrow, amber while the car's lane
+ * change warning lights that side's mirror, red for its urgent warning (indicating towards a car there). From
+ * driverassistanceapplications.LateralCollisionAvoidance's statusLaneChangeWarning (each new raw value logged once: not
+ * yet seen on a car). The strip makes room for them only on a car that has sent the function (hudBlindSeen).
  */
 const fs = require('fs');
 const path = require('path');
@@ -42,6 +46,8 @@ const CLOCK_W = 26;
 // the time's colour (setting hudIndClockColour): white or grey, or the arrows' colour
 const CLOCK_COLOURS = { white: '#f2f4f7', grey: GREY, arrows: null };
 const FROST_C = 3, ICE = '#bfe6ff';
+// the blind spot bars (#331): the room each side takes, and their colours (warning, urgent warning)
+const BLIND_PAD = 12, BLIND = { warn: '#ffb020', acute: '#ff3b30' };
 const pick = (v, table, def) => (Object.prototype.hasOwnProperty.call(table, v) ? v : def);
 /**
  * The strip's look from the settings: { colour, idle, gap, middle, clock12, clockColour, w (its picture's width), size (%), x, y
@@ -51,8 +57,11 @@ function styleOf(settings) {
     const g = (k) => (settings ? settings.get(k) : undefined), num = (k, lo, hi, def) => { const n = Number(g(k)); return isFinite(n) && g(k) !== undefined && g(k) !== null && g(k) !== '' ? Math.max(lo, Math.min(hi, n)) : def; };
     const gap = pick(g('hudIndGap'), WIDTHS, 'normal');
     const middle = pick(g('hudIndMiddle'), MIDDLES, 'hold');
+    // (the blind spot bars: on a car that has sent its lane change warning, unless switched off)
+    const blind = g('hudBlindSeen') === true && g('hudIndBlind') !== false;
     return { colour: pick(g('hudIndColour'), COLOURS, 'green'), idle: pick(g('hudIndIdle'), IDLE, 'off'), gap: gap, middle: middle,
-        clock12: g('hudClockUnit') === '12', clockColour: pick(g('hudIndClockColour'), CLOCK_COLOURS, 'white'), w: WIDTHS[gap] + (middle === 'clock' ? CLOCK_W : 0),
+        clock12: g('hudClockUnit') === '12', clockColour: pick(g('hudIndClockColour'), CLOCK_COLOURS, 'white'),
+        blind: blind, w: WIDTHS[gap] + (middle === 'clock' ? CLOCK_W : 0) + (blind ? 2 * BLIND_PAD : 0),
         size: num('hudIndSize', 50, 200, 100), x: num('hudIndX', -400, 400, 0), y: num('hudIndY', -300, 300, 0), shift: num('hudIndShift', -300, 300, 0) };
 }
 const BLINK_MS = 660;   // the arrows' on-off period (about 90 a minute, as the car's lamps)
@@ -67,7 +76,21 @@ const TURN = { DAUERBLINKEN_LINKS: 'left', TIPPBLINKEN_LINKS: 'left', DAUERBLINK
 const TURN_NO = { 1: 'both', 6: 'both', 7: 'left', 8: 'right', 9: 'left', 10: 'right', 12: 'both', 13: 'both', 16: 'both', 18: 'left', 19: 'right',
     20: 'left', 21: 'right', 22: 'left', 23: 'right', 24: 'both', 25: 'both' };
 /** 'left', 'right', 'both' or null from StatusFunctionsIndicators. */
-function turnOf(v) { const x = v && typeof v === 'object' ? v.activeFunctionIndicateDirection : v; return (typeof x === 'number' ? TURN_NO[x] : TURN[x]) || null; }
+/* A name the catalog doesn't have: some head units give these names shortened (#330, a G80 on iDrive 8: "RECHTS",
+ * "DAUERBLINKEN", "WARNBLINKEN", "BLINKEN"): the hazards by WARN / CRASH, the side from the stalk's own field
+ * (controlIndicateDirection: TIPP_ / DAUER_BLINKEN_LINKS_EIN 1 / 3, ..._RECHTS_EIN 2 / 4, BEIDSEITIGES_BLINKEN_EIN 8),
+ * else from the name; BLINKEN (BLINKEN_AUS), the lock and alarm flashes and the rest are none. */
+const CONTROL_NO = { 1: 'left', 3: 'left', 2: 'right', 4: 'right', 8: 'both' };
+const sideOf = (s) => (/BEIDSEITIG/.test(s) ? 'both' : /RECH/.test(s) ? 'right' : /(^|_)LINK/.test(s) ? 'left' : null);   // (BLINKEN has LINK in it)
+function turnByName(v, x) {
+    // (off, and the lock, alarm, announcement and reversing flashes: none)
+    if (typeof x !== 'string' || /AUS$|^BLINKEN$|ANKUEND|QUITT|DWA|REVERS|UEBERFALL/.test(x)) return null;
+    if (/WARN|CRASH/.test(x)) return 'both';
+    const c = v && typeof v === 'object' ? v.controlIndicateDirection : undefined;
+    const byStalk = typeof c === 'number' ? CONTROL_NO[c] || null : typeof c === 'string' ? sideOf(c) : null;
+    return byStalk || (/BLINKEN|RECH|LINK/.test(x) ? sideOf(x) : null);
+}
+function turnOf(v) { const x = v && typeof v === 'object' ? v.activeFunctionIndicateDirection : v; return (typeof x === 'number' ? TURN_NO[x] : TURN[x]) || turnByName(v, x); }
 
 /* The car's lamp beat (Light.Indicators): { on (a lamp lit: statusIndicateDirection left, right or both), sync (its
  * statusIndicateDirectionStop: synchronise or a new beat), fast (frequencyIndicateDirection: the failed-bulb beat) }. */
@@ -85,6 +108,18 @@ function lampOf(v) {
 const AUTO_H = { AUTOH_AKTIVIERT_UND_HAELT_FAHRZEUG: 'holding', AUTOH_AKTIVIERT_UND_HAELT_FAHRZEUG_NICHT: 'on' };
 const AUTO_H_NO = { 2: 'holding', 1: 'on' };
 function autoHoldOf(v) { const x = v && typeof v === 'object' ? v.statusAutoH : v; return (typeof x === 'number' ? AUTO_H_NO[x] : AUTO_H[x]) || null; }
+
+/* The lane change warning (LateralCollisionAvoidance lateralCollisionAvoidanceQualifiers, #331): { left, right } each
+ * 'warn' (WARNING_LEFT / _RIGHT 1: a car in the blind spot, the mirror lit), 'acute' (ACUTE_WARNING_... 2, and 3 with the
+ * steering's nudge) or null, and seen (the car has the function: available or active, or a warning). */
+const LCW_ON = { FUNCTION_AVAILABLE: 1, FUNCTION_AVAILABLE_REDUCED: 1, FUNCTION_ACTIVE: 1, FUNCTION_ACTIVE_REDUCED: 1 }, LCW_ON_NO = { 1: 1, 3: 1, 9: 1, 11: 1 };
+const levelOf = (x) => (typeof x === 'number' ? ({ 1: 'warn', 2: 'acute', 3: 'acute' })[x] || null
+    : typeof x === 'string' ? (/ACUTE/.test(x) ? 'acute' : /^WARNING_/.test(x) ? 'warn' : null) : null);
+function blindOf(v) {
+    const w = v && typeof v === 'object' ? v.statusLaneChangeWarning : null, q = v && typeof v === 'object' ? v.qualifierLaneChangeWarning : undefined;
+    const left = w && typeof w === 'object' ? levelOf(w.statusLaneChangeWarningLeft) : null, right = w && typeof w === 'object' ? levelOf(w.statusLaneChangeWarningRight) : null;
+    return { left: left, right: right, seen: !!(left || right || byNameOrNo(q, LCW_ON, LCW_ON_NO)) };
+}
 
 /**
  * The car's indicators, kept from its watches: handlers() for main.js (one watch per interface, merged there),
@@ -122,11 +157,20 @@ function fitLine(k, e) {
  */
 function mono() { const t = process.hrtime(); return t[0] * 1000 + t[1] / 1e6; }
 function start(opts) {
-    const log = opts && opts.log, now = (opts && opts.now) || mono;
+    const log = opts && opts.log, now = (opts && opts.now) || mono, settings = opts && opts.settings;
     const file = opts && opts.dataDir ? path.join(opts.dataDir, 'blink.json') : null;
     // known: a period measured (now or on an earlier drive); offs: this signal's lamp-off messages (the car toggles)
-    const v = { turn: null, hold: null, turnAt: 0, fast: false, periodMs: BLINK_MS, beatMs: null, lastEdge: 0, edges: 0, offs: 0, known: false };
-    let lampOn = false, told = false, savedMs = 0, ks = [], es = [];
+    const v = { blindL: null, blindR: null, turn: null, hold: null, turnAt: 0, fast: false, periodMs: BLINK_MS, beatMs: null, lastEdge: 0, edges: 0, offs: 0, known: false };
+    // src: where this signal's edges come from, the first that gave one ('lamp': Light.Indicators, 'cds2': CDS2's
+    // statusIndicate, for a car that sends no lamp message, #323), the other one left alone for it; 'rep': the turn
+    // signal's own value sent again at each flash start (StatusFunctionsIndicators2, and ~80 ms later once more: a
+    // G06's, a G20's with neither of the others, #323), given up for the lamp or CDS2 when one of them comes
+    let lampOn = false, cdsOn = false, src = null, told = false, savedMs = 0, ks = [], es = [], reps = 0;
+    const take = (s) => {
+        if (src === s || src === null) return true;
+        if (src !== 'rep' || s === 'rep') return false;
+        ks = []; es = []; v.beatMs = null; v.offs = 0; return true;
+    };
     try {
         const k = file && JSON.parse(fs.readFileSync(file, 'utf8'));
         if (k && k.ms >= PERIOD_MIN && k.ms <= PERIOD_MAX) { v.periodMs = savedMs = Math.round(k.ms); v.known = true; if (log) log.info('indicators: blink every ' + v.periodMs + ' ms (measured before)'); }
@@ -137,8 +181,8 @@ function start(opts) {
         if (told || !v.turn) return;
         if (v.edges >= 3 || (!v.edges && t - v.turnAt >= 3000)) {
             told = true;
-            if (log) log.info(v.edges ? 'indicators: the lamp beat seen (' + v.edges + ' edges), blink every ' + Math.round(v.beatMs || v.periodMs) + ' ms'
-                : 'indicators: no lamp beat from the car (Indicators), blink every ' + v.periodMs + ' ms from the turn signal\'s start');
+            if (log) log.info(v.edges ? 'indicators: the lamp beat seen (' + v.edges + ' edges, from ' + ({ lamp: 'Indicators', cds2: 'CDS2', rep: 'the repeated turn signal' })[src] + '), blink every ' + Math.round(v.beatMs || v.periodMs) + ' ms'
+                : 'indicators: no lamp beat from the car (Indicators, CDS2, ' + reps + ' turn signal repeats), blink every ' + v.periodMs + ' ms from the turn signal\'s start');
         }
     };
     /** a lamp edge at t: its cycle on the signal's line, the line fitted again, the phase and period from it */
@@ -163,17 +207,49 @@ function start(opts) {
         v.lastEdge = t; v.edges++;
         return true;
     };
+    /** a turn signal message (either field): a new signal starts over (StatusFunctionsIndicators2's own change: the
+     * first flash's start); the same one again is a flash's start when it comes 0.4 of a beat or more after the last
+     * (the ~80 ms repeat not), or soon after the signal's start before any (the first flash). Only the very same
+     * message again is a repeat: one that changed with the side staying (a tap becoming a held signal, #323) comes when
+     * it happens, not at a flash. A changed message has its own ~80 ms echo (#323,
+     * 2.1.30's log): the first message 0.3 of a beat or less after a changed one is none. Three gaps in
+     * a row of about half the period: the failed-bulb beat; two of about the period: the normal one again. */
+    let votes = 0, lastStart = 0, lastMsg = {}, changedAt = 0;      // lastStart: the last flash start taken (an edge or not: the fit may merge it)
+    const turnMsg = (x, two) => {
+        const t = turnOf(x), at = now(), field = two ? 2 : 1;
+        const key = JSON.stringify(x && typeof x === 'object' ? [x.controlIndicateDirection, x.activeFunctionIndicateDirection] : x);
+        if (t !== v.turn) {
+            tell(at);
+            v.turn = t; v.turnAt = at; v.beatMs = null; v.lastEdge = 0; v.edges = 0; v.offs = 0; ks = []; es = []; src = null; reps = 0; votes = 0; lastStart = 0; changedAt = 0; told = false;
+            lastMsg = { [field]: key };
+            if (t && two) { lastStart = at; if (take('rep') && edge(at)) src = 'rep'; }
+            return;
+        }
+        const same = lastMsg[field] === undefined || lastMsg[field] === key;      // (this field's first: sent at a flash too)
+        lastMsg[field] = key;
+        if (!same) changedAt = at;
+        const echo = same && changedAt && at - changedAt < 0.3 * beatOf(v);
+        if (same) changedAt = 0;
+        if (!t || !same) return;
+        reps++;
+        const g = at - (lastStart || v.turnAt), first = !lastStart && g < 0.25 * beatOf(v);
+        // the ~80 ms repeat: none of a flash's start, but a sign the car sends its beat (as the lamp's off: wait for the next)
+        if (!first && (g < 0.4 * beatOf(v) || echo)) { if (src === 'rep') v.offs++; return; }
+        const had = lastStart; lastStart = at;
+        if (had && (src === 'rep' || src === null)) {
+            const r = g / v.periodMs, flip = v.fast ? r > 0.8 && r < 1.25 : r > 0.35 && r < 0.65;
+            votes = flip ? votes + 1 : 0;
+            if (votes >= (v.fast ? 2 : 3)) { v.fast = !v.fast; v.beatMs = null; ks = []; es = []; votes = 0; }
+        }
+        if (take('rep') && edge(at)) { src = 'rep'; tell(at); }
+    };
     const seen = [];
     const once = (what, raw) => { const k = what + JSON.stringify(raw); if (seen.length < 24 && seen.indexOf(k) < 0) { seen.push(k); if (log) log.info('indicators: ' + what + ' ' + JSON.stringify(raw)); } };
     return {
         handlers: () => ({
             'de.bmw.body.Light': {
-                StatusFunctionsIndicators: (x) => {
-                    const t = turnOf(x);
-                    if (t === v.turn) return;
-                    tell(now());
-                    v.turn = t; v.turnAt = now(); v.beatMs = null; v.lastEdge = 0; v.edges = 0; v.offs = 0; ks = []; es = []; told = false;
-                },
+                StatusFunctionsIndicators: (x) => turnMsg(x),
+                StatusFunctionsIndicators2: (x) => { once('turn signal (2)', x && typeof x === 'object' ? [x.controlIndicateDirection, x.activeFunctionIndicateDirection] : x); turnMsg(x, true); },
                 // the lamp lit again, or the car's sync while lit: an edge of the signal's blink
                 Indicators: (x) => {
                     once('lamp', x && typeof x === 'object' ? [x.statusIndicateDirection, x.statusIndicateDirectionStop, x.frequencyIndicateDirection] : x);
@@ -182,12 +258,37 @@ function start(opts) {
                     // an edge: the lamp coming on, the car's sync while lit, or (a car seen toggling) lit again most of
                     // a period after the last edge, its lamp-off message lost on the way
                     const missedOff = v.offs >= 2 && v.edges && t - v.lastEdge > 0.75 * beatOf(v);
-                    if (l.on && (!lampOn || l.sync || missedOff) && edge(t)) tell(t);
-                    if (!l.on && lampOn) v.offs++;
+                    if (l.on && (!lampOn || l.sync || missedOff) && take('lamp') && edge(t)) { src = 'lamp'; tell(t); }
+                    if (!l.on && lampOn && src === 'lamp') v.offs++;
                     lampOn = l.on;
                 },
             },
+            // the direction lit now (0 off, 1 left, 2 right, 3 both; 255: no value), on a car that sends no lamp
+            // message (#323): the same edges, from its own beat
+            'de.bmw.infotainment.vehicle.CDS2': {
+                statusIndicate: (x) => {
+                    const raw = x && typeof x === 'object' ? x.statusIndicateDirection : x;
+                    once('lamp (CDS2)', raw);
+                    const n = Number(raw);
+                    if (!(n >= 0 && n <= 3)) return;
+                    const on = n > 0, t = now();
+                    const missedOff = v.offs >= 2 && v.edges && t - v.lastEdge > 0.75 * beatOf(v);
+                    if (on && (!cdsOn || missedOff) && take('cds2') && edge(t)) { src = 'cds2'; tell(t); }
+                    if (!on && cdsOn && src === 'cds2') v.offs++;
+                    cdsOn = on;
+                },
+            },
             'de.bmw.chassis.VehicleStabilizationManagement': { StandStillFunction: (x) => { once('auto hold', x && x.statusAutoH); v.hold = autoHoldOf(x); } },
+            // the blind spot (#331): the HUD makes room for its bars once the car has shown it has the function
+            'de.bmw.dass.driverassistanceapplications.LateralCollisionAvoidance': {
+                lateralCollisionAvoidanceQualifiers: (x) => {
+                    const w = x && typeof x === 'object' ? x.statusLaneChangeWarning : null;
+                    once('blind spot', x && typeof x === 'object' ? [x.qualifierLaneChangeWarning, w && w.statusLaneChangeWarningLeft, w && w.statusLaneChangeWarningRight] : x);
+                    const b = blindOf(x);
+                    v.blindL = b.left; v.blindR = b.right;
+                    if (b.seen && settings && settings.get('hudBlindSeen') !== true) { settings.set('hudBlindSeen', true); if (log) log.info('indicators: this car has the blind spot warning: its bars on the HUD'); }
+                },
+            },
         }),
         value: () => { tell(now()); return v; },
     };
@@ -206,17 +307,18 @@ function clockOf(t, h12) {
  */
 function viewOf(ind, t, st, env) {
     const mid = (st && st.middle) || 'hold', turn = (ind && ind.turn) || null;
+    const blindL = st && st.blind && ind ? ind.blindL || null : null, blindR = st && st.blind && ind ? ind.blindR || null : null;
     const hold = mid === 'hold' && ind ? ind.hold || null : null;
     // (t: the blink's clock, start's; the time of day from env.wall, the wall clock, when given)
     const clock = mid === 'clock' ? clockOf(env && env.wall ? env.wall : t, st && st.clock12) : null;
     const out = env && env.outside, frost = mid === 'frost' && typeof out === 'number' && isFinite(out) && out <= FROST_C;
-    if (!turn && !hold && !clock && !frost) return null;
+    if (!turn && !hold && !clock && !frost && !blindL && !blindR) return null;
     // the signal's beat (start: fitted, or the car's period known, halved on the failed-bulb beat); st.shift: the blink
     // that much earlier (ms; the HUD shows a little after the cluster: hudIndShift, set by eye); a flash no edge
     // confirms within GUARD_MS: cut short
     const half = beatOf(ind) / 2;
     const lit = !!turn && Math.floor(Math.max(0, t + ((st && st.shift) || 0) - (ind.turnAt || 0)) / half) % 2 === 0 && !unconfirmed(ind, t);
-    return { left: lit && turn !== 'right', right: lit && turn !== 'left', turn: turn, hold: hold, clock: clock, frost: frost };
+    return { left: lit && turn !== 'right', right: lit && turn !== 'left', turn: turn, hold: hold, clock: clock, frost: frost, blindL: blindL, blindR: blindR };
 }
 /**
  * ms until the arrows next go on or off at time t (viewOf's blink), or null with no turn signal: hud.js redraws the
@@ -247,7 +349,7 @@ function unconfirmed(ind, t) {
     return ind.edges >= 2 && t > ind.lastEdge + beatOf(ind) + GUARD_MS;
 }
 /** A key for what viewOf drew: nothing sent while it's the same. */
-const viewKey = (w) => (w ? [w.left ? 'L' : '', w.right ? 'R' : '', w.hold || '', w.turn || '', w.clock || '', w.frost ? 'F' : ''].join('|') : '');
+const viewKey = (w) => (w ? [w.left ? 'L' : '', w.right ? 'R' : '', w.hold || '', w.turn || '', w.clock || '', w.frost ? 'F' : '', w.blindL || '', w.blindR || ''].join('|') : '');
 
 /** A snowflake of radius r at (cx, cy): three bars through the middle, each end with a small V. */
 function snowflake(cv, cx, cy, r, c) {
@@ -277,11 +379,13 @@ function draw(cv, w, st) {
     if (cv.clear) cv.clear();           // (a scaled surface on the HUD looks page has none: drawn over the preview)
     if (!w) return;
     st = st || styleOf(null);
-    const W = st.w || SW, cy = SH / 2, col = COLOURS[st.colour] || GREEN, idle = w.turn && IDLE[st.idle];
-    [['left', 18, -1], ['right', W - 18, 1]].forEach(([side, x, dir]) => {
+    const W = st.w || SW, cy = SH / 2, col = COLOURS[st.colour] || GREEN, idle = w.turn && IDLE[st.idle], pad = st.blind ? BLIND_PAD : 0;
+    [['left', 18 + pad, -1], ['right', W - 18 - pad, 1]].forEach(([side, x, dir]) => {
         if (w[side]) arrow(cv, x, cy, dir, col);
         else if (idle) arrow(cv, x, cy, dir, idle);
     });
+    // the blind spot bars, outside the arrows (#331)
+    if (pad) [[w.blindL, 2], [w.blindR, W - 8]].forEach(([b, x]) => { if (b && BLIND[b]) cv.roundRect(x, 4, 6, SH - 8, 3, BLIND[b]); });
     if (w.hold) {
         const c = w.hold === 'holding' ? col : GREY;
         cv.arc(W / 2, cy, 11.5, 14, 0, 360, c);
@@ -291,4 +395,4 @@ function draw(cv, w, st) {
     if (w.frost) snowflake(cv, W / 2, cy, 12, ICE);
 }
 
-module.exports = { start, mono, untilChange, fitLine, GUARD_MS, PERIOD_MIN, PERIOD_MAX, turnOf, lampOf, autoHoldOf, viewOf, viewKey, draw, styleOf, clockOf, COLOURS, CLOCK_COLOURS, WIDTHS, CLOCK_W, FROST_C, SW, SH, BLINK_MS };
+module.exports = { start, mono, untilChange, fitLine, GUARD_MS, PERIOD_MIN, PERIOD_MAX, turnOf, lampOf, autoHoldOf, blindOf, BLIND, BLIND_PAD, viewOf, viewKey, draw, styleOf, clockOf, COLOURS, CLOCK_COLOURS, WIDTHS, CLOCK_W, FROST_C, SW, SH, BLINK_MS };

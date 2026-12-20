@@ -58,6 +58,8 @@ const START_LOOK_MS = 30000;
 const ELEC_ON_MS = 3000, ELEC_OFF_MS = 2000;   // a hybrid's engine off this long: the electric setup; running this long: back     // after a head-unit start: how long the standing HUD app is looked for
 // the flash's on / off rhythm in ms (5 Hz), from the clock, so it looks the same at any frame rate
 const BLINK_MS = 100;
+/* The gearbox mode letter beside the gear only in a driving gear: not beside P, R or N (#333). */
+const driving = (d) => ['P', 'R', 'N'].indexOf(Draw.gearText(d || {})) < 0;
 // the redline shake: offsets (px) stepped every 100 ms while on the limiter. Each step moves the whole
 // picture, so the whole frame goes out (~2 MB/s at 10 steps a second): off by default
 const SHAKE = [[2, 1], [-2, -1], [1, -1], [-1, 1], [2, -1], [-2, 1]];
@@ -168,6 +170,27 @@ function placeOf(settings) {
 }
 
 /*
+ * Where the readouts go in a place of their own (#325): at their own size (hudRoSize, 100 %: as in a 100 % tach),
+ * first where the row sits in a 100 % tach at the tach's place, so turning it on moves nothing at 100 %; then
+ * moved by hudRoX / hudRoY from there. The tach's Size doesn't move or scale them.
+ */
+function readoutsPlaceOf(settings, style) {
+    const at = Draw.RO_AT[style] || Draw.RO_AT.standard;
+    const t100 = placeOf({ get: (k) => (k === 'hudSize' ? 100 : settings.get(k)) }), k100 = t100.w / IW;
+    const k = clamp(numOf(settings, 'hudRoSize', 100), 40, 200) / 100 * k100;
+    const w = Math.round(Draw.RW * k), h = Math.round(Draw.RH * k);
+    const x = Math.round(t100.x + at[0] * k100) + clamp(numOf(settings, 'hudRoX', 0), -400, 400);
+    const y = Math.round(t100.y + at[1] * k100) + clamp(numOf(settings, 'hudRoY', 0), -300, 300);
+    return { x: clamp(x, 0, SCENE.w - w), y: clamp(y, 0, SCENE.h - h), w: w, h: h };
+}
+
+/** The readouts' own place when they have one (setting and layout), else null: kept clear like the tach. */
+function readoutsApartOf(settings) {
+    const style = settings.get('hudStyle');
+    return settings.get('hudRoApart') === true && Draw.RO_STYLES.indexOf(style) >= 0 ? readoutsPlaceOf(settings, style) : null;
+}
+
+/*
  * Where the directions go: the bottom right corner of the glass (the test pattern's 120 px frame, x 120..680,
  * y 120..360, seen whole on a G21), right of BMW's limit sign and speed at the bottom left; "hudNavX" / "hudNavY"
  * move them (px). Their own size: they don't scale or move with the tach.
@@ -224,7 +247,8 @@ function signalsPlaceOf(settings, look) {
     const cx = Math.round(t.x + t.w / 2 - w / 2), cy = Math.round(t.y + t.h / 2 - h / 2);
     const win = SCENE.window, nav = navPlaceOf(settings), sp = SCENE.speed;
     const over = (a, b) => b && b.w && a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
-    const fits = (r) => r.x >= win.x && r.y >= win.y && r.x + w <= win.x + win.w && r.y + h <= win.y + win.h && !over(r, sp) && !over(r, nav) && !over(r, t);
+    const ro = readoutsApartOf(settings);
+    const fits = (r) => r.x >= win.x && r.y >= win.y && r.x + w <= win.x + win.w && r.y + h <= win.y + win.h && !over(r, sp) && !over(r, nav) && !over(r, t) && !over(r, ro);
     const spots = [[cx, t.y + t.h + G], [cx, t.y - h - G], [t.x - w - G, cy], [t.x + t.w + G, cy]].map((p) => ({ x: p[0], y: p[1], w: w, h: h }));
     // moved by hand (HUD looks > Indicators): from under the tach, wherever that puts it on the scene
     const r = st.x || st.y ? { x: spots[0].x + st.x, y: spots[0].y + st.y } : spots.find(fits) || spots[0];
@@ -243,7 +267,9 @@ function navPlaceOf(settings) {
     // covering anything weighs far more than reaching past the glass's edge (px outside it, summed per side)
     const G = SCENE.glass;
     const outside = (r) => Math.max(G.x - r.x, 0) + Math.max(r.x + r.w - G.x - G.w, 0) + Math.max(G.y - r.y, 0) + Math.max(r.y + r.h - G.y - G.h, 0);
-    const cost = (r) => (overlapOf(r, t) + overlapOf(r, SCENE.speed)) * 1000 + outside(r);
+    // (and the readouts, in a place of their own: #325)
+    const ro = readoutsApartOf(settings);
+    const cost = (r) => (overlapOf(r, t) + overlapOf(r, SCENE.speed) + (ro ? overlapOf(r, ro) : 0)) * 1000 + outside(r);
     let best = tries[0];
     tries.forEach((r) => { if (cost(r) < cost(best)) best = r; });
     return at(best.x + dx, best.y + dy);
@@ -290,8 +316,12 @@ const PROFILE_KEYS = ['hudStyle', 'hudPalette', 'hudGearFont', 'hudLabels', 'hud
     'hudChip', 'hudKnockWarn', 'hudLaunch', 'hudPeak', 'hudShake',
     // size and place: a setup of its own can sit elsewhere (2026-11-10: a small one in a corner for Comfort)
     'hudSize', 'hudX', 'hudY',
+    // the readouts in a place of their own (#325, 2026-12-18): on or not, their size and place
+    'hudRoApart', 'hudRoSize', 'hudRoX', 'hudRoY',
     // the indicators strip, shown or not and its look (#323, 2026-12-16: Comfort's own, as the rest of a setup)
-    'hudIndicators', 'hudIndMiddle', 'hudIndColour', 'hudIndClockColour', 'hudIndIdle', 'hudIndGap', 'hudIndSize', 'hudIndX', 'hudIndY'];
+    'hudIndicators', 'hudIndMiddle', 'hudIndColour', 'hudIndClockColour', 'hudIndIdle', 'hudIndGap', 'hudIndBlind', 'hudIndSize', 'hudIndX', 'hudIndY',
+    // the directions' corner (and the tyre widget there), each setup's own (#325, 2026-12-19)
+    'hudNavX', 'hudNavY'];
 /*
  * The setups besides Sport: Comfort (Comfort / Eco Pro, Adaptive) and, on a car known to be a plug-in hybrid
  * (hudHybridSeen), Hybrid (its Hybrid, Electric and battery modes; 2026-11-10: a hybrid's everyday mode, where its
@@ -430,6 +460,8 @@ function optsFrom(settings, drive) {
         lights: lights !== 'off', gt3: lights === 'gt3', dim: settings.get('hudUnlit') === 'dim', rev: revOf(settings),
         lightStyle: settings.get('lights'), warmOil: numOf(settings, 'warmOil', 80),
         mode: on('hudShowMode'),
+        // the readouts in their own place (#325): left out of the tach's picture, drawn by their own layer
+        roApart: settings.get('hudRoApart') === true && Draw.RO_STYLES.indexOf(style) >= 0,
         // knock (the engine unit's ignition retard): the warning on by default, the readout off
         knock: settings.get('hudShowKnock') === true, knockWarn: settings.get('hudKnockWarn') !== false,
         // the launch time (0-100 km/h or 0-60 mph) and its difference to the best, after a standing start
@@ -693,7 +725,7 @@ function demoFrame(tMs, o, cueState, lead, now) {
         chip: dm.chip && o.chip !== 'off' && dm.chipAge < 1500 ? { verdict: dm.chip.verdict, age: dm.chipAge, burst: o.chip === 'burst' } : null,
         shake: o.shake && cue.limiter ? SHAKE[Math.floor(now / 100) % SHAKE.length] : null,
         readouts: readoutsFor(d, dm.gearbox, dm.boost, sp, o, dm),
-        mode: o.mode && (dm.mode === 'M' || dm.mode === 'S' || dm.mode === 'D') ? dm.mode : null,
+        mode: o.mode && (dm.mode === 'M' || dm.mode === 'S' || dm.mode === 'D') && driving(d) ? dm.mode : null,
         opts: o,
     };
 }
@@ -839,6 +871,7 @@ function start(ctx, src) {
      * The same corner shows the tyre widget (hud-tyres.js) when the directions have nothing: it is the directions' layer
      * and place, so the two never overlap and the directions always come first.
      */
+    let navPlacedKey = '', sigPlacedKey = '';
     let navLayer = 0, navCur = null, navPrev = null, navFirst = true, navLast = '', navGiving = false;
     const dropNav = () => { if (cr && navLayer) cr.drop(navLayer); navLayer = 0; navLast = ''; corner = ''; };
     /** What the directions do now: { show, giveWay } (nothing while the demo plays or without the source). */
@@ -878,6 +911,7 @@ function start(ctx, src) {
             if (monoMs() - navFailedAt < NAV_RETRY_MS) return;
             const r = navPlaceOf(placeView());
             navLayer = cr.image({ target: 'hud', klass: 'overlay', z: 0, x: r.x, y: r.y, w: r.w, h: r.h, iw: HudNav.NW, ih: HudNav.NH, fps: 5, sampling: 'bilinear' });
+            navPlacedKey = rectKey(r);
             if (!navLayer) { if (!navRefusedLogged) { navRefusedLogged = true; log.warn('hud: directions layer refused by the client'); } return; }
             navRefusedLogged = false;
             navCur = new Canvas(HudNav.NW, HudNav.NH); navPrev = new Canvas(HudNav.NW, HudNav.NH); navFirst = true; navLast = '';
@@ -920,13 +954,14 @@ function start(ctx, src) {
         const ex = st.middle === 'frost' && !playing && src.extras ? src.extras() : null;
         // (the blink on its own steady clock, HudSignals.mono; the time shown from the wall's)
         const env = { outside: playing ? -2 : ex && ex.outside, wall: Date.now() };
-        const w = HudSignals.viewOf(playing ? { turn: 'left', hold: 'holding', turnAt: 0 } : src.indicators(), playing ? Date.now() : HudSignals.mono(), st, env);
+        const w = HudSignals.viewOf(playing ? { turn: 'left', hold: 'holding', turnAt: 0, blindR: 'warn' } : src.indicators(), playing ? Date.now() : HudSignals.mono(), st, env);
         if (!w) { if (sigLayer) dropSignals(); return; }
         if (!sigLayer) {
             if (monoMs() - sigFailedAt < NAV_RETRY_MS) return;
             sigLook = want;
             const r = signalsPlaceOf(pv, sigLook);
             sigLayer = cr.image({ target: 'hud', klass: 'overlay', z: 0, x: r.x, y: r.y, w: r.w, h: r.h, iw: sigLook.w, ih: HudSignals.SH, fps: SIG_FPS, sampling: 'bilinear' });
+            sigPlacedKey = rectKey(r);
             if (!sigLayer) { sigFailedAt = monoMs(); return; }
             sigCv = new Canvas(sigLook.w, HudSignals.SH); sigLast = '';
         }
@@ -940,6 +975,31 @@ function start(ctx, src) {
         if (key === sigLast) return;
         HudSignals.draw(sigCv, w, sigLook);
         if (cr.pixels(sigLayer, null, asBuffer(sigCv.d))) sigLast = key;
+    };
+
+    /*
+     * The readouts in a place of their own (setting "hudRoApart", #325): their own layer at readoutsPlaceOf, the
+     * readouts row (or the shift grade) the tach's picture then leaves out; sent whole when what it shows changes.
+     */
+    let roLayer = 0, roCv = null, roLast = '', roPlaced = '', roFailedAt = -Infinity;
+    const dropReadouts = () => { if (cr && roLayer) cr.drop(roLayer); roLayer = 0; roLast = ''; roPlaced = ''; };
+    const drawReadoutsLayer = (f) => {
+        const o = f.opts;
+        if (!o.roApart) { if (roLayer) dropReadouts(); return; }
+        const r = readoutsPlaceOf(placeView(), o.style), rk = rectKey(r);
+        if (!roLayer) {
+            if (monoMs() - roFailedAt < NAV_RETRY_MS) return;
+            roLayer = cr.image({ target: 'hud', klass: 'overlay', z: 0, x: r.x, y: r.y, w: r.w, h: r.h, iw: Draw.RW, ih: Draw.RH, fps: FPS_MAX, sampling: 'bilinear' });
+            if (!roLayer) { roFailedAt = monoMs(); return; }
+            roCv = new Canvas(Draw.RW, Draw.RH); roLast = ''; roPlaced = rk;
+        } else if (rk !== roPlaced) { cr.set(roLayer, r); roPlaced = rk; }
+        const c = f.chip, age = c && c.burst ? (c.age < 500 || c.age > 1200 ? Math.floor(c.age / 40) : 'h') : '';
+        const key = [c ? c.verdict + (c.text || '') + age : '', f.readouts.map((x) => x.label + x.value + x.tone + (x.tyres ? x.tyres.join('/') : '')).join(','),
+            o.style, o.palette, o.clearLabels].join('|');
+        if (key === roLast) return;
+        roCv.clear();
+        Draw.drawReadoutsBox(roCv, f);
+        if (cr.pixels(roLayer, null, asBuffer(roCv.d))) roLast = key;
     };
 
     const connect = safe('connect', () => {
@@ -971,11 +1031,13 @@ function start(ctx, src) {
                 log.info('hud: directions layer ' + state + (reason ? ' (' + reason + ')' : ''));
                 if (state === 'error') navFailed('failed');
             } else if (sigLayer && ref === sigLayer && state === 'error') { log.warn('hud: indicators layer failed'); dropSignals(); sigFailedAt = monoMs(); }
+            else if (roLayer && ref === roLayer && state === 'error') { log.warn('hud: readouts layer failed'); dropReadouts(); roFailedAt = monoMs(); }
         }));
         cr.on('refused', safe('refused', (op, ref, reason) => {
             log.warn('hud: refused ' + op + ' ' + ref + ': ' + reason);
             if (navLayer && ref === navLayer) navFailed('refused');
             if (sigLayer && ref === sigLayer) { dropSignals(); sigFailedAt = monoMs(); }
+            if (roLayer && ref === roLayer) { dropReadouts(); roFailedAt = monoMs(); }
         }));
         cr.connect();
         log.info('hud: connecting to cluster-render');
@@ -991,7 +1053,7 @@ function start(ctx, src) {
     };
     const stopTimer = () => { if (timer) clearInterval(timer); timer = null; stopReads(); };
 
-    const dropLayer = safe('drop', () => { stopTimer(); dropNav(); dropSignals(); if (cr && layer) cr.drop(layer); layer = 0; shown = ''; hiddenLogged = false; navGiving = false; });
+    const dropLayer = safe('drop', () => { stopTimer(); dropNav(); dropSignals(); dropReadouts(); if (cr && layer) cr.drop(layer); layer = 0; shown = ''; hiddenLogged = false; navGiving = false; });
 
     const disconnect = safe('disconnect', () => {
         dropLayer();
@@ -1009,8 +1071,11 @@ function start(ctx, src) {
         const r = rect();
         // where the size and position settings put the tach: drawn there at that size, blended over the pattern
         // (a scaled copy of the 400x130 picture would lose its see-through and dim parts: drawImage is opaque)
-        if (r.w === IW && r.h === IH) { const t = new Canvas(IW, IH); drawHud(t, sample()); cv.blit(t, r.x, r.y); }
-        else Draw.drawLayer(Draw.scaled(cv, r.w / IW, r.x, r.y), sample());
+        const smp = sample();
+        if (r.w === IW && r.h === IH) { const t = new Canvas(IW, IH); drawHud(t, smp); cv.blit(t, r.x, r.y); }
+        else Draw.drawLayer(Draw.scaled(cv, r.w / IW, r.x, r.y), smp);
+        // the readouts in their own place (#325): there, at their size
+        if (smp.opts.roApart) { const rr = readoutsPlaceOf(placeView(), smp.opts.style); Draw.drawReadoutsBox(Draw.scaled(cv, rr.w / Draw.RW, rr.x, rr.y), smp); }
         // where the directions go (setting "Directions"): a sample turn at 100 %, its frame at any size; the tyre
         // widget's sample there when the directions are off and the widget isn't (on a car that sends tyres)
         const tw = HudTyres.widgetOf(settings), tyresOn = tw.show !== 'off' && settings.get('hudTyresSeen') === true;
@@ -1063,7 +1128,7 @@ function start(ctx, src) {
             chip: chipNow(o, now),
             shake: o.shake && cue.limiter ? SHAKE[Math.floor(now / 100) % SHAKE.length] : null,
             readouts: readouts(d, gb, sp, o),
-            mode: o.mode && (mode === 'M' || mode === 'S' || mode === 'D') ? mode : null,
+            mode: o.mode && (mode === 'M' || mode === 'S' || mode === 'D') && driving(d) ? mode : null,
             opts: o,
         };
     }
@@ -1234,7 +1299,7 @@ function start(ctx, src) {
             const toMap = !playing && mapFirst();
             if (toMap !== mapLogged) { mapLogged = toMap; log.info(toMap ? 'hud: given way to the map on the HUD' : 'hud: the map gave the HUD back'); }
             if (calm(playing) === 'hide' || nv.giveWay || ring || off || toMap) {
-                dropNav(); dropSignals();
+                dropNav(); dropSignals(); dropReadouts();
                 if (layer) {
                     cr.drop(layer); layer = 0;
                     // the old layer's target state isn't the new one's: forget it (keeping a guard
@@ -1268,15 +1333,16 @@ function start(ctx, src) {
             const pr = rect();
             if (rectKey(pr) !== placedKey) {
                 cr.set(layer, pr); placedKey = rectKey(pr);
-                if (navLayer) cr.set(navLayer, navPlaceOf(placeView()));
-                if (sigLayer) cr.set(sigLayer, signalsPlaceOf(placeView()));
                 log.info('hud: moved to ' + pr.x + ',' + pr.y + ' ' + pr.w + 'x' + pr.h + ' (the driving mode\'s own place)');
             }
+            // the directions and indicators follow their own place: a setup's own (Comfort's, in hudComfortSetup)
+            // changed on the Place tab, or another mode with the gauge where it was (#325)
+            placeSides();
         }
         // nothing to draw while the HUD isn't showing (behind BMW's content, disabled, unavailable):
         // the first frame after it is sent whole. No target event yet: draw (it may never come).
         if (paused()) {
-            first = true; lastKey = ''; navFirst = true; navLast = '';
+            first = true; lastKey = ''; navFirst = true; navLast = ''; roLast = '';
             stopReads();
             return;
         }
@@ -1296,6 +1362,8 @@ function start(ctx, src) {
         // and its fuel rate only while the fuel readout is on and the engine runs
         if (src.fuel) { const run = isNum(src.data().rpm) && src.data().rpm > 400; if (oNow.fuel && run) src.fuel.start(); else src.fuel.stop(); }
         const f = frameData();
+        // the readouts in their own place (#325): their own layer, a fault in it drops it, never the tach's frame
+        try { drawReadoutsLayer(f); } catch (e) { log.warn('hud: readouts: ' + (e && e.stack || e)); dropReadouts(); }
         // the same inputs draw the same frame: skip it (idle, a steady cruise, no rpm)
         const key = frameKey(f);
         if (!first && key === lastKey) return;
@@ -1326,7 +1394,7 @@ function start(ctx, src) {
             moving ? Math.round(c.from / 25) : '', moving ? Math.round(c.at / 25) : '', f.shift, f.redline, f.max, moving ? Math.round((f.peak || 0) / 25) : '',
             f.chip ? f.chip.verdict + (f.chip.text || '') + age : '', f.shake ? f.shake.join(',') : '', f.mode || '',
             f.readouts.map((r) => r.label + r.value + r.tone + (r.tyres ? r.tyres.join('/') : '')).join(','),
-            o.style, o.palette, o.gear, o.rpm, o.bar, o.lights, o.gt3, o.dim, o.lightStyle, o.clearLabels, o.gearFont].join('|');
+            o.style, o.palette, o.gear, o.rpm, o.bar, o.lights, o.gt3, o.dim, o.lightStyle, o.clearLabels, o.gearFont, o.roApart].join('|');
     }
 
     /** The tach's image layer at the current place and size, with fresh canvases (the next frame is sent whole). */
@@ -1340,9 +1408,17 @@ function start(ctx, src) {
         cur = new Canvas(IW, IH); prev = new Canvas(IW, IH); first = true; lastKey = '';
     }
 
+    /** The directions' and the indicators' layers moved to where the driving mode's setup puts them (when that moved). */
+    function placeSides() {
+        if (!navLayer && !sigLayer) return;
+        const pv = placeView();
+        if (navLayer) { const r = navPlaceOf(pv), k = rectKey(r); if (k !== navPlacedKey) { cr.set(navLayer, r); navPlacedKey = k; } }
+        if (sigLayer) { const r = signalsPlaceOf(pv, sigLook), k = rectKey(r); if (k !== sigPlacedKey) { cr.set(sigLayer, r); sigPlacedKey = k; } }
+    }
+
     const showTach = safe('tach', () => {
         const r = rect();
-        if (shown === 'tach') { if (layer) { cr.set(layer, r); placedKey = rectKey(r); } if (navLayer) cr.set(navLayer, navPlaceOf(placeView())); if (sigLayer) cr.set(sigLayer, signalsPlaceOf(placeView())); return; }
+        if (shown === 'tach') { if (layer) { cr.set(layer, r); placedKey = rectKey(r); } navPlacedKey = sigPlacedKey = ''; placeSides(); return; }
         dropLayer();
         // hidden by the driving mode: no layer yet, the timer makes it when the mode allows
         // (or the car off or switching on / off: the timer makes it once that's over, holdOff)
@@ -1397,7 +1473,7 @@ function start(ctx, src) {
         if (m === 'test') showTestPattern(); else showTach();
     });
 
-    const HUD_KEYS = ['hud', 'hudSize', 'hudX', 'hudY', 'hudNavX', 'hudNavY', 'hudNav'];
+    const HUD_KEYS = ['hud', 'hudSize', 'hudX', 'hudY', 'hudNavX', 'hudNavY', 'hudNav', 'hudRoApart', 'hudRoSize', 'hudRoX', 'hudRoY'];
     settings.onChange(safe('setting', (key) => {
         if (key === 'hudFps' && timer) { clearInterval(timer); timer = setInterval(tick, Math.round(1000 / fps())); log.info('hud: ' + fps() + ' fps'); return; }
         // the indicators' look: their layer made again (its size, place and colours) with the next frame
@@ -1475,4 +1551,4 @@ function start(ctx, src) {
 }
 
 // writeAtomic: kept here too (it moved to files.js in 2.0) for code that calls Hud.writeAtomic
-module.exports = { signalsPlaceOf, layoutDrive, yieldsToMap, engineOffTracker, ELEC_ON_MS, ELEC_OFF_MS, start, revOf, writeAtomic, navPlaceOf, BMW_SPEED, GLASS, sceneOf, useScene, scene: () => SCENE, optsFrom, PROFILE_KEYS, SETUPS, profileOf, comfortMode, setupMode, profileView, setComfortMode, setSetupMode, migrateProfiles, reactionMs, gearFontOf, M_STYLES, placeOf, outsideGlass, readoutsFor, rpmItem, electricalItems, electricalWants, MAX_READOUTS, METER_STYLES, driveModeOf, mSetupEngineModeOf, latestMode, calmFor, calmOpts, demoAt, DEMO_MS, demoFrame, shiftCue, drawDown };
+module.exports = { readoutsPlaceOf, signalsPlaceOf, layoutDrive, yieldsToMap, engineOffTracker, ELEC_ON_MS, ELEC_OFF_MS, start, revOf, writeAtomic, navPlaceOf, BMW_SPEED, GLASS, sceneOf, useScene, scene: () => SCENE, optsFrom, PROFILE_KEYS, SETUPS, profileOf, comfortMode, setupMode, profileView, setComfortMode, setSetupMode, migrateProfiles, reactionMs, gearFontOf, M_STYLES, placeOf, outsideGlass, readoutsFor, rpmItem, electricalItems, electricalWants, MAX_READOUTS, METER_STYLES, driveModeOf, mSetupEngineModeOf, latestMode, calmFor, calmOpts, demoAt, DEMO_MS, demoFrame, shiftCue, drawDown, driving };

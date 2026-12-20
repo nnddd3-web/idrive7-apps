@@ -7,11 +7,12 @@
  * found at an earlier start (o.known) are used until then, so a colour goes out at once. show(scene) puts a scene on,
  * frame by frame (_next). Through the head unit's gateway one write takes ~200 ms and only one is taken at a time, so
  * the number of writes is what counts: NAD 0 reaches every light of a bus at once (car-tested, G20 BDC_G05), so a bus
- * gets one write for the colour most of its lights want, then single writes only for the lights that differ - a
- * whole-car colour is 2 writes instead of 19. The 6E answer does not prove a light took it: a still colour's writes
- * are sent once more AGAIN_MS after the last of them (no read-back: two reads would hold the gateway for seconds). A
- * still colour holds 60 s and is written again every 40 s, a moving one holds 5 s. carColour() gives every light back
- * to the car (NAD 0 off, sent once more).
+ * whose lights all want one colour gets one write - a whole-car colour is 2 writes instead of 19 - and a bus with two
+ * colours on it single writes for the lights whose colour changes (_plan: never one zone's colour on the other's
+ * lights on the way). The first writes after a change are logged (_traceFrom). The 6E answer does not prove a light
+ * took it: a still colour's writes are sent once more AGAIN_MS after the last of them (no read-back: two reads would
+ * hold the gateway for seconds). A still colour holds 60 s and is written again every 40 s, a moving one holds 5 s.
+ * carColour() gives every light back to the car (NAD 0 off, sent once more).
  * flash(rgb, ms) lays a colour over everything for a moment; overlay(key, test, at) lays one over the lights test(light)
  * picks until overlay(key, null) - at(ms, on) with on flipping each frame, so a blink is as fast as the writes go (the turn signal's glow, an open door; the rest keep the scene, or the car's own
  * colour); dim(f) scales the brightness (night). Writes that fail
@@ -32,7 +33,7 @@
  *   l.at(light) -> what the light shows now ({ rgb, bright })     l.rate -> writes a second
  */
 const EventEmitter = require('events');
-const { BDC, BUSES, BDC_G11, parseStatus, writeFrame, releaseFrame } = require('./lin');
+const { BDC, BUSES, BDC_G11, recordSize, parseStatus, writeFrame, brightFrame, releaseFrame } = require('./lin');
 const S = require('./scenes');
 
 const HOLD_S = 60, RENEW_MS = 40000, MOVE_HOLD_S = 5, MOVE_RENEW_MS = 3000;
@@ -43,7 +44,9 @@ const HOLD_WAIT_MS = 3000;     // hold(): the longest it waits for a write (or r
 const BUSY_TRIES = 6, BUSY_MS = 400;   // a read answered "busy": asked again up to 6 times, 0.4 s, 0.8 s, ... apart
 
 const echo = (sid, did) => (u) => (u[0] === sid + 0x40 && u[1] === did[0] && u[2] === did[1]) || (u[0] === 0x7f && u[1] === sid);
-const same = (a, b) => !!a && !!b && Math.abs(a.bright - b.bright) < 2 && a.rgb.every((x, i) => Math.abs(x - b.rgb[i]) < 3);
+const sameRgb = (a, b) => !!a && !!b && a.every((x, i) => Math.abs(x - b[i]) < 3);
+const same = (a, b) => !!a && !!b && Math.abs(a.bright - b.bright) < 2 && sameRgb(a.rgb, b.rgb);
+const TRACE_WRITES = 40;       // after a change (a colour, a scene, the colours back to the car): that many writes logged
 
 class Lights extends EventEmitter {
     constructor(o) {
@@ -68,22 +71,27 @@ class Lights extends EventEmitter {
         this._holds = new Set(); this._idle = [];
         this._cmds = [];               // one-off writes (command()), sent between the lights' writes
         this._own = new Map();         // carOwn(): key -> test(light), the lights the car drives itself meanwhile
-        this.bdc = BDC;                // where the body module's light functions answer (0x40; another address: _findBdc)
+        this.bdc = this.lights.length && this.lights.every((l) => l.bdc === 0x10) ? 0x10 : BDC;
         this.writeFirst = !!o.writeFirst;
         this.blind = this.lights.length > 0 && this.lights.every((l) => l.blind);
         this.readFail = false;         // the last find(): reads busy or silent (the kind blind mode is for)
+        this.keepColour = !!o.keepColour;   // breathing in two colours: one write a bus that sets the brightness alone
+        this._trace = 0; this._traceT = 0;  // writes still to log, and since when (the change they follow)
     }
+
+    // Keep the address with the list, including blind mode where no read follows a restart.
+    _remember() {
+        this.emit('found', this.lights.map((l) => Object.assign({}, l, { bdc: this.bdc })));
+    }
+
+    /** The next TRACE_WRITES writes logged, each with its time since now, what it was and how long it took. */
+    _traceFrom() { this._trace = TRACE_WRITES; this._traceT = this.now(); }
 
     get rate() { const t = this.now(); this._times = this._times.filter((x) => t - x < 3000); return this._times.length / 3; }
     /** Whole frames a second (every light on the same moment of a moving scene). */
     get fps() { const t = this.now(); this._frames = this._frames.filter((x) => t - x < 5000); return this._frames.length / 5; }
 
-    /**
-     * The body module's light functions at another address (once a start, when 0x40 doesn't answer): every unit's
-     * index (22 F150 to all), then the light read (bus 1) at the gateway (0x10) and at any other address that names
-     * itself a body module. -> true when one answered with lights (this.bdc is then that address).
-     */
-    async _findBdc() {
+    async _otherBodyUnits() {
         let units = new Map();
         try { units = await this.diag.functional(0x22, [0xf1, 0x50], { idleMs: 3000, maxMs: 15000 }); } catch (e) { this.log.info('lights: units scan: ' + (e && e.message || e)); }
         const idx = (u) => (u && u[0] === 0x62 ? u.slice(3, 6).map((x) => (x < 16 ? '0' : '') + x.toString(16).toUpperCase()).join('') : null);
@@ -92,15 +100,24 @@ class Lights extends EventEmitter {
         if (!list.length) this.log.info('lights: units answering: none');
         for (let i = 0; i < list.length; i += 12) this.log.info('lights: units answering' + (i ? ' (more)' : '') + ': ' + list.slice(i, i + 12).join(' '));
         const BODY = ['0F2680', '0F2050', '0F19C0'];        // BDC_G05, BDC_G11, BDC
-        const tries = [0x10].concat(Array.from(units.keys()).filter((a) => a !== BDC && a !== 0x10 && BODY.indexOf(idx(units.get(a))) >= 0));
-        for (const at of tries) {
-            const did = BUSES[0].read;
+        return Array.from(units.keys()).filter((a) => a !== BDC && a !== 0x10 && BODY.indexOf(idx(units.get(a))) >= 0);
+    }
+
+    async _findBdc(standardOnly) {
+        const tries = [BDC, 0x10].concat(standardOnly ? [] : await this._otherBodyUnits());
+        for (const at of tries.filter((a) => a !== this.bdc)) for (let bus = 0; bus < BUSES.length; bus++) {
+            const did = BUSES[bus].read;
             let r = null, err = null;
             try { r = await this.diag.physical(at, 0x22, did, 15000, echo(0x22, did), { pendingTimeoutMs: 15000 }); } catch (e) { err = String(e && e.message || e); }
-            const got = r ? parseStatus(0, r) : null;
+            const got = r ? parseStatus(bus, r) : null;
             this.log.info('lights: the light read at ' + at.toString(16).toUpperCase() + ': ' + (got ? got.length + ' lights'
                 : r ? 'no lights (' + r.map((x) => x.toString(16)).join(' ') + ')' : 'no answer' + (err ? ' (' + err + ')' : '')));
-            if (got && got.length) { this.bdc = at; this.log.info('lights: the body module\'s lights answer at ' + at.toString(16).toUpperCase() + ': using it'); return true; }
+            if (got && got.length) {
+                this.bdc = at;
+                this.kind = undefined;
+                this.log.info('lights: the body module\'s lights answer at ' + at.toString(16).toUpperCase() + ': using it');
+                return true;
+            }
         }
         return false;
     }
@@ -125,10 +142,10 @@ class Lights extends EventEmitter {
         if (!took.length) return false;
         this.lights = took.map((bus) => ({ bus, nad: ALL, loc: 0, name: 'All lights, bus ' + (bus + 1), part: 'upper', x: 0.5, y: 0.35 + 0.3 * bus,
             x2: null, y2: null, rgb: [0, 0, 0], bright: 0, fault: false, blind: true }));
-        this.blind = true; this.error = null;
+        this.blind = true; this.error = null; this.retryProbe = false;
         this.state = this.scene ? 'ours' : 'car';
         this.log.info('lights: the body module takes writes but not the light reads: one colour on all lights (bus ' + took.map((b) => b + 1).join(', ') + ')');
-        this.emit('found', this.lights.map((l) => Object.assign({}, l)));
+        this._remember();
         this.emit('change');
         this._kick();
         return true;
@@ -140,6 +157,32 @@ class Lights extends EventEmitter {
         try { r = await this.diag.physical(this.bdc, 0x22, [0xf1, 0x50], 5000, echo(0x22, [0xf1, 0x50])); } catch (e) { r = null; }
         this.kind = r && r[0] === 0x62 && r.length >= 6 ? r.slice(3, 6).map((x) => (x < 16 ? '0' : '') + x.toString(16).toUpperCase()).join('') : null;
         this.log.info('lights: body module ' + (this.kind ? this.kind + (this.kind === BDC_G11 ? ' (BDC_G11: its light names)' : '') : 'index not read'));
+    }
+
+    // BCP_SP21 configuration can list locations missing from the colour status. A configuration
+    // slot is evidence for the log only, never a new address to write.
+    async _inventory(found) {
+        if (!this._loggedInventory) this._loggedInventory = new Set();
+        for (let bus = 0; bus < BUSES.length; bus++) {
+            if (this._stopped || this._holds.size) return;
+            const did = [0xe3, 0xd3 + bus], prefix = 'lights: LIN ' + (bus + 1);
+            const rows = found.filter((l) => l.bus === bus);
+            if (!rows.length || this._loggedInventory.has(bus)) continue;
+            this._loggedInventory.add(bus);
+            this.log.info(prefix + ' status NAD=location(hex): ' + rows.map((l) => l.nad + '=' + l.loc.toString(16)).join(' '));
+            let r;
+            try { r = await this.diag.physical(this.bdc, 0x22, did, 3000, echo(0x22, did), { maxRetries: 0 }); }
+            catch (e) { this.log.info(prefix + ' configuration: ' + e); return; }
+            if (!r || r.length !== 55 || r[0] !== 0x62 || r[1] !== did[0] || r[2] !== did[1]) {
+                this.log.info(prefix + ' configuration: ' + (r ? 'unexpected reply (' + r.length + ' bytes)' : 'no answer'));
+                continue;
+            }
+            const slots = [];
+            for (let i = 3; i < r.length; i += 2) {
+                if (r[i + 1] !== 0xff) slots.push((1 + (i - 3) / 2) + '=' + r[i + 1].toString(16) + '/' + r[i]);
+            }
+            this.log.info(prefix + ' configured slot=location(hex)/check: ' + slots.join(' '));
+        }
     }
 
     /** Reads which lights the car has (the ones known so far stay while it reads, and when nothing answers). */
@@ -158,6 +201,10 @@ class Lights extends EventEmitter {
             this.log.warn('lights: none found (writes not taken, reads left out)');
             return this.lights;
         }
+        const retry = this.retryProbe && !force;
+        if (force || retry) this._probed = false;
+        this.error = null;
+        this.retryProbe = false;
         const had = this.lights;
         if (!had.length) { this.state = 'finding'; this.emit('change'); }
         const found = [], silent = [];
@@ -177,6 +224,8 @@ class Lights extends EventEmitter {
             }
             if (reply && reply[0] === 0x62 && this.kind === undefined) await this._kind();
             const got = reply ? parseStatus(bus, reply, this.kind) : null;
+            // (the reply's size and its records': a body module whose records are not BMW's 10 bytes shows here)
+            if (got) this.log.info('lights: bus ' + (bus + 1) + ' reply ' + reply.length + ' bytes, records of ' + recordSize(reply));
             if (got) { found.push.apply(found, got); continue; }
             silent.push(bus);
             if (!reply || (reply[0] === 0x7f && (reply[2] === 0x21 || reply[2] === 0x78))) hung++;
@@ -187,19 +236,25 @@ class Lights extends EventEmitter {
                 this.log.info('lights: bus ' + (bus + 1) + ' no answer after ' + Math.round((this.now() - t0) / 1000) + ' s: ' + how + (this.error ? ' (' + this.error + ')' : ''));
             }
         }
+        if (this.kind === '0F28B0' && found.length) await this._inventory(found);
         // every bus silent: is the body module there at all? One read every module answers (its session, 22 F186),
-        // once a start, says whether the light reads alone go unanswered or nothing reaches it (#197)
-        if (!found.length && silent.length === BUSES.length && !this._probed) {
+        // says whether the light reads alone go unanswered or nothing reaches it (#197)
+        if (!found.length && silent.length === BUSES.length && !this._probed && !(opts && opts.relocated)) {
             this._probed = true;
             let r = null, err = null;
-            try { r = await this.diag.physical(BDC, 0x22, [0xf1, 0x86], 5000, echo(0x22, [0xf1, 0x86])); } catch (e) { err = String(e && e.message || e); }
+            try { r = await this.diag.physical(this.bdc, 0x22, [0xf1, 0x86], 5000, echo(0x22, [0xf1, 0x86])); } catch (e) { err = String(e && e.message || e); }
             this.log.info('lights: the body module itself: ' + (r ? 'answers (' + r.map((x) => x.toString(16)).join(' ') + ')'
                 : 'no answer either' + (err ? ' (' + err + ')' : '')));
-            // nothing at 0x40 at all: where does this car's body module answer? (#197: a G05 whose BDC shows only its
-            // gateway, 0x10, and the head unit refuses 0x40.) Read-only; the lights move there only if one answers.
-            if (!r && await this._findBdc()) return this.find(opts);
+            // A gateway can answer F186 without owning the cached lights. On automatic
+            // retries check only the two standard addresses to keep the units scan off a busy link.
+            if (!r || had.length) {
+                if (await this._findBdc(retry || !!r)) return this.find({ force, relocated: true });
+                // A cached list can mask a transport outage and suppress the normal empty-list retry.
+                this.retryProbe = (!r && had.length > 0) || /TEMPORARILY_NOT_ACCEPTED|BUSY/i.test(err || this.error || '');
+            }
         }
         this.readFail = !found.length && hung === BUSES.length;
+        if (opts && opts.relocated && this.readFail && had.length) this.retryProbe = true;
         if (this.readFail && !had.length && await this._tryBlind('the light reads failed')) return this.lights;
         if (!found.length && had.length) {
             this.log.warn('lights: no answer' + (this.error ? ': ' + this.error : '') + ', the ' + had.length + ' known kept');
@@ -214,7 +269,7 @@ class Lights extends EventEmitter {
         }
         // a light known already stays the same object (what it shows is kept by it)
         this.lights = found.map((f) => { const k = had.find((l) => l.bus === f.bus && l.nad === f.nad); return k ? Object.assign(k, f) : f; });
-        if (found.length) this.blind = false;
+        if (found.length) { this.blind = false; this._probed = false; }
         this.state = found.length ? (this.scene ? 'ours' : 'car') : 'none';
         if (found.length) {
             this.error = null;
@@ -222,7 +277,7 @@ class Lights extends EventEmitter {
             for (let i = 0; i < found.length; i += 8) {
                 this.log.info('lights: ' + (i ? '(more) ' : found.length + ' found: ') + found.slice(i, i + 8).map((l) => l.name + (l.part === 'lower' ? ' (lower)' : '')).join(', '));
             }
-            this.emit('found', found.map((l) => Object.assign({}, l)));
+            this._remember();
         } else this.log.warn('lights: none found' + (this.error ? ': ' + this.error : ''));
         this.emit('change');
         this._kick();
@@ -246,7 +301,7 @@ class Lights extends EventEmitter {
 
     show(scene) {
         const once = S.lasts(scene);
-        this.scene = scene; this.t0 = this.now(); this._frame = null;
+        this.scene = scene; this.t0 = this.now(); this._frame = null; this._traceFrom();
         clearTimeout(this._onceTimer);
         // a once-only scene (welcome, pulse) runs, then its "then" (null: the car's colour), else its still colour
         if (once) {
@@ -267,7 +322,7 @@ class Lights extends EventEmitter {
     carColour() {
         clearTimeout(this._onceTimer);
         this.scene = null;
-        this._frame = null;
+        this._frame = null; this._traceFrom();
         this._giveBack();
         if (this.lights.length) this.state = 'car';
         this.emit('change');
@@ -317,7 +372,7 @@ class Lights extends EventEmitter {
 
     dim(f) { if (f !== this._dim) { this._dim = f; this._frame = null; this._kick(); } }
     /** The lights' colours worked out again (a light changed zone: setting decorWith). */
-    redraw() { this._frame = null; this._kick(); }
+    redraw() { this._frame = null; this._traceFrom(); this._kick(); }
     /**
      * A one-off write to the body module (2E <data>), sent in turn with the lights' writes (the gateway takes one at a
      * time) -> its reply, or null (no answer, or the lights not writing: none found, held, stopped).
@@ -362,40 +417,50 @@ class Lights extends EventEmitter {
                 const it = this._frame.todo.shift();
                 // renewed in time for its hold, which may be a shorter one than now's (#197: a blink's writes hold 5 s,
                 // and the still colour after it was renewed only after 40 s: the car's own colour in between)
-                const due = it.need.some((l) => { const had = this._last.get(l); return !same(it.want, had) || now - had.at > Math.min(renew, had.hold * 1000 - 2000); });
+                const due = it.each.some((e) => { const had = this._last.get(e.light); return !same(e.want, had) || now - had.at > Math.min(renew, had.hold * 1000 - 2000); });
                 if (!due) continue;
                 this._frame.wrote = true;
-                return { lights: it.lights, want: it.want, hold, frame: writeFrame(it.lights[0].bus, it.nad, it.want.rgb, it.want.bright, hold) };
+                const bus = it.lights[0].bus;
+                return { lights: it.lights, each: it.each, want: it.want, hold, keep: !!it.keep, nad: it.nad,
+                    frame: it.keep ? brightFrame(bus, it.nad, it.want.bright, hold) : writeFrame(bus, it.nad, it.want.rgb, it.want.bright, hold) };
             }
         }
         return null;
     }
 
     /**
-     * One frame's writes: for each bus the colour most of its lights want, as one write to all of them (NAD 0), then
-     * a write for each light that wants another. [{ lights (written), need (the lights it is for), want, nad }]
+     * One frame's writes, every light straight from its colour to the new one. A bus whose lights all want one colour
+     * gets one write to all of them (NAD 0); a bus with lights of two colours (upper and lower) a write for each light
+     * that needs one: NAD 0 there put one zone's colour on the other's lights until their own writes came, a wrong
+     * colour for up to a second and a half at every change and at every frame of a moving scene (#264 was its
+     * renewal). The single writes go front to back over both buses, so a change sweeps through the cabin.
+     * keepColour: a bus whose lights show their colours already and want one brightness (breathing in two colours)
+     * gets one write that sets the brightness alone (brightFrame).
+     * [{ lights (written), each: [{ light, want }] (what each of them is to show), want (written), nad, keep }]
      */
     _plan(t) {
-        const items = [], moving = S.moves(this.scene) || !!(this._flash && this.now() < this._flash.until + 50) || !!(this._overs && this._overs.size);
+        const whole = [], singles = [], now = this.now(), key = (w) => w.rgb.join() + '/' + w.bright;
         for (let bus = 0; bus < BUSES.length; bus++) {
             // (no scene: only the lights an overlay or a flash colours; the others keep the car's own colour)
-            const all = this.lights.filter((l) => l.bus === bus).sort((a, b) => a.y - b.y);
+            const all = this.lights.filter((l) => l.bus === bus);
             const at = all.map((l) => this.at(l, null, t)), on = all.filter((l, i) => at[i]), wants = at.filter((w) => w);
             if (!on.length) continue;
-            const key = (w) => w.rgb.join() + '/' + w.bright, count = {};
-            wants.forEach((w) => { count[key(w)] = (count[key(w)] || 0) + 1; });
-            const top = Object.keys(count).sort((a, b) => count[b] - count[a])[0];
+            const each = on.map((l, i) => ({ light: l, want: wants[i] }));
             // (NAD 0 reaches every light of the bus: only when all of them take a colour of ours)
-            let most = on.length === all.length && count[top] > 1 ? wants.find((w) => key(w) === top) : null;
-            // a still colour with lights of the bus in another one (upper and lower): NAD 0 only when the colour changes.
-            // Its renewal (every 40 s) and the once-more after it went to every light, and the others showed the most
-            // wanted colour until their own writes came (#264: the upper lights flashed the lower colour), so then only
-            // the lights due are written, each its own colour.
-            if (most && !moving && count[top] < on.length && on.every((l, i) => key(wants[i]) !== top || same(wants[i], this._last.get(l)))) most = null;
-            if (most) items.push({ lights: on, need: on.filter((l, i) => key(wants[i]) === top), want: most, nad: ALL });
-            on.forEach((l, i) => { if (!most || key(wants[i]) !== top) items.push({ lights: [l], need: [l], want: wants[i], nad: l.nad }); });
+            const every = on.length === all.length && on.length > 1;
+            if (every && wants.every((w) => key(w) === key(wants[0]))) { whole.push({ lights: on, each, want: wants[0], nad: ALL }); continue; }
+            const shows = (e) => { const had = this._last.get(e.light); return !!had && sameRgb(had.rgb, e.want.rgb) && now - had.at < had.hold * 1000 - 1000; };
+            if (every && this.keepColour && wants.every((w) => w.bright === wants[0].bright) && each.every(shows)) {
+                whole.push({ lights: on, each, want: { rgb: null, bright: wants[0].bright }, nad: ALL, keep: true });
+                continue;
+            }
+            singles.push.apply(singles, each.map((e) => ({ lights: [e.light], each: [e], want: e.want, nad: e.light.nad })));
         }
-        return items;
+        // the light written longest ago first, then front to back: a change goes through the cabin from the dash, and
+        // colours that follow each other fast (a drag on the ring) reach every light in turn, not the front ones only
+        const since = (it) => { const had = this._last.get(it.lights[0]); return had ? had.at : -Infinity; };
+        singles.sort((a, b) => (since(a) - since(b)) || ((a.lights[0].y || 0) - (b.lights[0].y || 0)));
+        return whole.concat(singles);
     }
 
     /** A still colour's writes once more (a light that missed one takes it now), or the give-back once more. */
@@ -461,16 +526,23 @@ class Lights extends EventEmitter {
                     return;
                 }
                 let reply = null;
+                const sent = this.now();
                 // one write at a time (the gateway takes no second); a busy gateway is asked again soon, not after 1 s
                 try { reply = await this.diag.physical(this.bdc, 0x2e, w.frame, 1500, echo(0x2e, w.frame), { retryBaseMs: 20, maxRetries: 10 }); } catch (e) { this.error = String(e && e.message || e); }
+                if (this._trace > 0) {
+                    this._trace--;
+                    const f = w.frame, what = w.off ? 'off' : (w.keep ? 'brightness ' + f[4] + ', colour kept' : f.slice(5, 8).join(',') + ' at ' + f[4]) + ' for ' + f[8] + ' s';
+                    this.log.info('lights: write +' + (sent - this._traceT) + ' ms bus ' + (f[0] === BUSES[0].write[0] ? 1 : 2) + ' NAD ' + f[2] + ': ' + what
+                        + ' -> ' + (reply ? reply.slice(0, 3).map((x) => x.toString(16)).join(' ') : 'no answer') + ', ' + (this.now() - sent) + ' ms');
+                }
                 if (reply && reply[0] === 0x6e) {
                     this._fails = 0; this.writes++; this._times.push(this.now());
                     // (a bus given back: once more later; one not taken is not)
                     if (w.off && w.r.bus !== undefined && !w.r.again && this._gave.indexOf(w.r.bus) < 0) this._gave.push(w.r.bus);
-                    w.lights.forEach((l) => {
-                        if (w.off) { this._last.delete(l); return; }
-                        this._last.set(l, { rgb: w.want.rgb, bright: w.want.bright, at: this.now(), hold: w.hold });
-                        this._sentNow.add(l);
+                    if (w.off) w.lights.forEach((l) => this._last.delete(l));
+                    else w.each.forEach((e) => {
+                        this._last.set(e.light, { rgb: e.want.rgb, bright: e.want.bright, at: this.now(), hold: w.hold });
+                        this._sentNow.add(e.light);
                     });
                     if (this.error) { this.error = null; this.emit('change'); }
                 } else {
