@@ -1,0 +1,170 @@
+{
+  "id": "my_bmw",
+  "title": "My BMW",
+  "description": "Personal My BMW cloud companion: weather, fuel range, 12V battery, TPMS, CBS service, read-only ECU fault scan and sync to your private iPhone PWA via VPS",
+  "version": "1.0.0",
+  "vendor": "custom",
+  "loggingId": "OAA7",
+  "iconGlyph": "gauge",
+  "autostart": true,
+  "internet": true,
+  "dtcDb": true,
+  "mguHmi": ["ID7", "ID8"],
+  "requires": { "idrive7-renderd": "2.1.15" },
+  "signals": {
+    "de.bmw.infrastructure.VehicleCondition": {
+      "_optional": "sleep guard for read-only diagnostics and parked sync",
+      "VehicleCondition": "s",
+      "vehicleConditionNoCrc": "s"
+    },
+    "de.bmw.infotainment.vehicle.CDS": {
+      "statusEngineSpeed2": "rs",
+      "statusEngineTemperature": "rs",
+      "statusBattery2": "rs"
+    },
+    "de.bmw.infotainment.vehicle.Vehicle2": {
+      "statusCarSpeed2": "rs",
+      "statusVehiclePartType": "rs"
+    },
+    "de.bmw.infotainment.KombiIF": {
+      "_optional": "odometer, range and fuel level",
+      "statusRangeTankStatus": "rs"
+    },
+    "de.bmw.infrastructure.EnvironmentalInformation": {
+      "_optional": "outside temperature",
+      "ExteriorTemperature": "s"
+    },
+    "de.bmw.infotainment.vehicle.TPMS": {
+      "_optional": "tyre pressures, targets and temperatures",
+      "statusTyrePressure": "rs",
+      "statusTargetTyrePressure": "rs",
+      "statusTyreTemperature": "rs"
+    },
+    "de.bmw.infotainment.KombiInterface_2": {
+      "_optional": "Condition Based Service (CBS) list",
+      "cbsDataServiceList": "rs"
+    },
+    "de.bmw.infotainment.vehicle.Vehicle": {
+      "_optional": "pressure and temperature display units",
+      "statusNewCurrentUnitsStatusExt": "rs"
+    },
+    "com.harman.infotainment.systemfunctions.tasu.tasu.InternalTasu": {
+      "_instances": "SystemFunctionsInternalTasuInst1",
+      "_methods": ["sendTasuRequest"],
+      "_broadcasts": ["sendTasuResponse"]
+    }
+  },
+  "startWidget": {
+    "name": "My BMW",
+    "layout": "LT_Table_OnlineApps_DriveRecorderWidget",
+    "image": "BackgroundImage1",
+    "scale": 2,
+    "size": [384, 256],
+    "safe": [0.09, 0.17],
+    "cells": {
+      "ErrorInfo": [false, "Bool"],
+      "background": [true, "Bool"],
+      "ProgressbarVisible": [false, "Bool"],
+      "TextRecordings": ["", "Text"]
+    }
+  },
+  "screens": [
+    {
+      "name": "MAIN",
+      "kind": "canvas",
+      "title": "My BMW",
+      "buttons": [
+        ["BTN_NEXT_PAGE", "Next tab"],
+        ["BTN_SCAN", "Scan faults"],
+        ["BTN_SYNC", "Sync now"],
+        ["BTN_SETTINGS", "Settings"]
+      ]
+    }
+  ],
+  "settings": [
+    {
+      "key": "city",
+      "label": "Weather city",
+      "type": "choice",
+      "default": "nn",
+      "options": [
+        ["nn", "Нижний Новгород"],
+        ["msk", "Москва"],
+        ["spb", "Санкт-Петербург"],
+        ["kzn", "Казань"],
+        ["ekb", "Екатеринбург"],
+        ["krd", "Краснодар"],
+        ["sch", "Сочи"],
+        ["mnk", "Минск"]
+      ]
+    },
+    {
+      "key": "syncMin",
+      "label": "Sync interval",
+      "type": "number",
+      "unit": "min",
+      "default": 5,
+      "steps": [2, 5, 10, 15, 30]
+    },
+    {
+      "key": "autoScanDrive",
+      "label": "Auto-scan faults on ignition",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "widgetFit",
+      "label": "Home-screen widget: picture",
+      "type": "choice",
+      "default": "large",
+      "options": [
+        ["small", "Small, clear of the edges"],
+        ["medium", "Medium"],
+        ["large", "Fill the widget"]
+      ]
+    },
+    {
+      "key": "theme",
+      "label": "Colour theme",
+      "type": "choice",
+      "default": "m_tricolour",
+      "options": [
+        ["m_red", "M Red"],
+        ["m_tricolour", "M Tricolour"],
+        ["ice", "Ice White"],
+        ["amber", "Night Amber"]
+      ]
+    },
+    {
+      "key": "layout",
+      "label": "Screen layout",
+      "type": "choice",
+      "default": "full",
+      "options": [
+        ["full", "Full screen"],
+        ["standard", "Standard"]
+      ]
+    },
+    {
+      "key": "renderer",
+      "label": "Renderer",
+      "type": "choice",
+      "default": "auto",
+      "options": [
+        ["auto", "GPU 60 fps (default)"],
+        ["software", "Software"]
+      ]
+    },
+    {
+      "key": "demo",
+      "label": "Demo data",
+      "type": "choice",
+      "default": "auto",
+      "options": [
+        ["auto", "Auto"],
+        ["on", "Always"],
+        ["off", "Never"]
+      ]
+    }
+  ]
+}
