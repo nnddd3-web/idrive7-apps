@@ -6,6 +6,7 @@
 const mgu = require('./kit/mgu');
 const { withAlpha, ScaledCanvas } = require('./kit/canvas');
 const G = require('./kit/gauges');
+const { fitText } = require('./kit/text-layout');
 const Car = require('./kit/car');
 const { DriveLog } = require('./kit/drivelog');
 const { watchCondition } = require('./kit/condition');
@@ -259,6 +260,14 @@ async function background(bg) {
     }, 60 * 1000);
     if (syncTimer.unref) syncTimer.unref();
 
+    const retryTimer = setInterval(function () {
+        const parked = typeof live.vehicleState === 'number' && live.vehicleState >= 1 && live.vehicleState <= 3;
+        if (!parked && !cloud.lastSyncAt && !cloud.busy) {
+            runSync(true).catch(function () {});
+        }
+    }, 20 * 1000);
+    if (retryTimer.unref) retryTimer.unref();
+
     return { cloud: cloud, scanner: scanner, live: live, buildTelemetry: buildTelemetry, runSync: runSync };
 }
 
@@ -280,6 +289,7 @@ mgu.run({
         let page = 0;
         let armedRotate = 0;
         let faultOffset = 0;
+        let faultFilter = 'all';
         let qrCacheKey = '';
         let qrCache = null;
 
@@ -357,7 +367,12 @@ mgu.run({
 
         if (ui.onVisible) {
             ui.onVisible(function (name, on) {
-                if (name === 'MAIN') watchExtras(on);
+                if (name === 'MAIN') {
+                    watchExtras(on);
+                    if (on && !cloud.busy && (!cloud.paired || !cloud.lastSyncAt || Date.now() - cloud.lastSyncAt > 30000)) {
+                        bgd.runSync(true).then(render);
+                    }
+                }
             });
         }
         if (!ui.isVisible || ui.isVisible('MAIN')) watchExtras(true);
@@ -456,10 +471,13 @@ mgu.run({
 
             // Faults & Sync footer
             const flt = scanner.snapshot();
-            const fActive = flt ? flt.activeCount : 0;
-            const fTotal = flt ? flt.totalCount : 0;
-            const fText = flt ? (S.faultsShort + ': ' + fActive + ' / ' + fTotal) : (S.faultsShort + ': --');
-            cv.text(fText, 800, 422, 24, fActive > 0 ? t.crit : GO, { font: 'bold' });
+            const fActive = flt ? (flt.activeCount || 0) : 0;
+            const fTotal = flt ? (flt.totalCount || 0) : 0;
+            const fMem = flt ? (typeof flt.memoryCount === 'number' ? flt.memoryCount : Math.max(0, fTotal - fActive)) : 0;
+            const fText = flt
+                ? (S.faultsShort + ': ' + fActive + ' / ' + fTotal + (fMem > 0 ? ' (' + S.filterMemory.toLowerCase() + ': ' + fMem + ')' : ''))
+                : (S.faultsShort + ': --');
+            cv.text(fText, 800, 422, 24, fActive > 0 ? t.crit : (fTotal > 0 ? t.warn : GO), { font: 'bold', literal: true });
 
             const qText = cloud.queue.length ? ' · ' + S.queue + ': ' + cloud.queue.length : '';
             cv.text((cloud.lastSyncAt ? S.lastSync + ': ' + fmtRelTime(cloud.lastSyncAt, isRu) : S.neverSynced) + qText, 800, 462, 20, t.dim);
@@ -508,11 +526,24 @@ mgu.run({
             });
         }
 
+        function getFilteredFaults(flt) {
+            const items = flt && Array.isArray(flt.items) ? flt.items : [];
+            if (faultFilter === 'active') return items.filter(function (f) { return !!f.active; });
+            if (faultFilter === 'memory') return items.filter(function (f) { return !f.active; });
+            return items;
+        }
+
         function renderFaults(cv, t) {
             G.panel(cv, t, 24, 58, 1552, 446, S.faultsTitle);
             const flt = scanner.snapshot();
+            const ecus = flt ? (flt.ecuCount || 0) : (scanner.busy ? scanner.replies : 0);
+            const allItems = flt && Array.isArray(flt.items) ? flt.items : [];
+            const active = flt ? (typeof flt.activeCount === 'number' ? flt.activeCount : allItems.filter(function (x) { return !!x.active; }).length) : 0;
+            const total = flt ? (typeof flt.totalCount === 'number' ? flt.totalCount : allItems.length) : 0;
+            const memory = flt ? (typeof flt.memoryCount === 'number' ? flt.memoryCount : Math.max(0, total - active)) : 0;
             const btnLabel = scanner.busy ? S.scanning : S.scanNow;
-            G.button(cv, t, 1316, 70, 232, 44, btnLabel, function () {
+
+            G.button(cv, t, 250, 68, 206, 40, btnLabel, function () {
                 if (scanner.busy) return;
                 scanner.scan({ demo: settings.get('demo'), onProgress: render }).then(function () {
                     faultOffset = 0;
@@ -521,44 +552,84 @@ mgu.run({
                 });
             }, { key: 'scan_btn' });
 
-            const ecus = flt ? flt.ecuCount : (scanner.busy ? scanner.replies : 0);
-            const active = flt ? flt.activeCount : 0;
-            const total = flt ? flt.totalCount : 0;
-            cv.text(S.ecus + ': ' + ecus + '   ·   ' + S.activeShort + ': ' + active + '   ·   ' + S.total + ': ' + total, 54, 128, 22, active > 0 ? t.warn : t.dim, { font: 'bold', literal: true });
-            cv.text(S.scanHint, 54, 152, 18, t.dim, { literal: true });
+            G.segment(cv, t, 472, 68, 556, 40, [
+                {
+                    key: 'flt_all',
+                    label: S.filterAll + ' (' + total + ')',
+                    on: faultFilter === 'all',
+                    run: function () { faultFilter = 'all'; faultOffset = 0; render(); },
+                },
+                {
+                    key: 'flt_active',
+                    label: S.filterActive + ' (' + active + ')',
+                    on: faultFilter === 'active',
+                    run: function () { faultFilter = 'active'; faultOffset = 0; render(); },
+                },
+                {
+                    key: 'flt_memory',
+                    label: S.filterMemory + ' (' + memory + ')',
+                    on: faultFilter === 'memory',
+                    run: function () { faultFilter = 'memory'; faultOffset = 0; render(); },
+                },
+            ]);
+
+            cv.text(S.ecus + ': ' + ecus + '  ·  ' + S.activeShort + ': ' + active + '  ·  ' + S.inMemoryShort + ': ' + memory, 1548, 95, 20, active > 0 ? t.crit : t.dim, { font: 'bold', align: 'right', literal: true });
 
             if (!flt) {
                 cv.text(S.scanEmpty, 54, 250, 28, t.dim, { font: 'bold' });
+                cv.text(S.scanHint, 54, 476, 18, t.dim, { literal: true });
                 return;
             }
-            const items = Array.isArray(flt.items) ? flt.items : [];
+            const items = getFilteredFaults(flt);
             if (!items.length) {
-                cv.text(S.scanOk, 54, 250, 32, GO, { font: 'bold' });
+                const emptyMsg = faultFilter === 'active' ? S.scanNoActive : (faultFilter === 'memory' ? S.scanNoMemory : S.scanOk);
+                cv.text(emptyMsg, 54, 250, 30, GO, { font: 'bold', literal: true });
+                cv.text(S.scanHint, 54, 476, 18, t.dim, { literal: true });
                 return;
             }
             const perPage = 5;
-            if (faultOffset >= items.length) faultOffset = 0;
+            const totalPages = Math.max(1, Math.ceil(items.length / perPage));
+            if (faultOffset >= items.length) faultOffset = (totalPages - 1) * perPage;
+            if (faultOffset < 0) faultOffset = 0;
+            const curPage = Math.floor(faultOffset / perPage) + 1;
             const slice = items.slice(faultOffset, faultOffset + perPage);
             slice.forEach(function (f, idx) {
-                const y = 166 + idx * 56;
-                cv.roundRect(52, y, 1496, 48, 10, t.panelTop);
-                cv.strokeRoundRect(52, y, 1496, 48, 10, 1, f.active ? t.crit : t.panelEdge);
-                const pillLabel = f.active ? S.active : (f.pending ? S.pending : S.stored);
-                G.pill(cv, t, 62, y + 9, 154, 30, pillLabel, { color: f.active ? t.crit : t.warn, size: 16 });
-                cv.text(f.code, 232, y + 32, 22, t.text, { font: 'bold', literal: true });
-                cv.text(safeText(f.ecu, 22), 348, y + 32, 20, CYAN, { font: 'bold', literal: true });
-                const desc = safeText((isRu ? f.textRu : f.textEn) || f.textEn || S.noDesc, 68);
-                cv.text(desc, 640, y + 32, 20, t.text, { literal: true });
+                const y = 126 + idx * 62;
+                const isAct = !!f.active;
+                const isPend = !isAct && !!f.pending;
+                const pillLabel = isAct ? (f.state === 'lamp' ? S.lamp : S.active) : (isPend ? S.pending : S.inMemory);
+                const pillCol = isAct ? t.crit : (isPend ? t.warn : t.dim);
+                const strokeCol = isAct ? withAlpha(t.crit, 0.65) : (isPend ? withAlpha(t.warn, 0.45) : t.panelEdge);
+
+                cv.roundRect(52, y, 1496, 54, 10, t.panelTop);
+                cv.strokeRoundRect(52, y, 1496, 54, 10, 1, strokeCol);
+                G.pill(cv, t, 64, y + 11, 154, 32, pillLabel, { color: pillCol, size: 16 });
+                cv.text(f.code, 236, y + 35, 22, t.text, { font: 'bold', literal: true });
+                const ecuLabel = fitText(cv, safeText(f.ecu || '', 32), 20, 260, { font: 'bold', literal: true });
+                cv.text(ecuLabel, 356, y + 35, 20, CYAN, { font: 'bold', literal: true });
+                const descRaw = safeText((isRu ? f.textRu : f.textEn) || f.textEn || S.noDesc, 110);
+                const desc = fitText(cv, descRaw, 20, 1532 - 632, { literal: true });
+                cv.text(desc, 632, y + 35, 20, isAct ? t.text : t.dim, { literal: true });
             });
+
+            cv.text(S.scanHint, 54, 476, 18, t.dim, { literal: true });
             if (items.length > perPage) {
-                G.button(cv, t, 1316, 448, 110, 42, '←', function () {
+                const trackY = 126;
+                const trackH = 302;
+                const barH = Math.max(40, Math.round(trackH * (perPage / items.length)));
+                const barY = trackY + Math.round((trackH - barH) * (faultOffset / Math.max(1, items.length - perPage)));
+                cv.roundRect(1560, barY, 6, barH, 3, withAlpha(t.text, 0.3));
+                cv.scroll = { y: 122, bar: { x: 1560, y: barY, w: 6, h: barH } };
+
+                cv.text(S.pageOf + ' ' + curPage + ' / ' + totalPages, 1294, 476, 19, t.dim, { align: 'right', font: 'bold', literal: true });
+                G.button(cv, t, 1312, 448, 108, 40, '<', function () {
                     faultOffset = Math.max(0, faultOffset - perPage);
                     render();
-                }, { key: 'flt_prev' });
-                G.button(cv, t, 1438, 448, 110, 42, '→', function () {
+                }, { key: 'flt_prev', glyph: 'left' });
+                G.button(cv, t, 1432, 448, 108, 40, '>', function () {
                     faultOffset = faultOffset + perPage < items.length ? faultOffset + perPage : 0;
                     render();
-                }, { key: 'flt_next' });
+                }, { key: 'flt_next', glyph: 'right' });
             }
         }
 
@@ -680,6 +751,22 @@ mgu.run({
         }
         if (ctx.onTab) {
             ctx.onTab(function (i) { page = i; return render(); });
+        }
+        if (typeof ctx.onScroll === 'function') {
+            ctx.onScroll(function (dy) {
+                if (page !== 2) return false;
+                const items = getFilteredFaults(scanner.snapshot());
+                const perPage = 5;
+                if (items.length <= perPage) return false;
+                const maxOffset = Math.max(0, (Math.ceil(items.length / perPage) - 1) * perPage);
+                const step = dy > 0 ? perPage : (dy < 0 ? -perPage : 0);
+                if (!step) return false;
+                const next = G.clamp(faultOffset + step, 0, maxOffset);
+                if (next === faultOffset) return false;
+                faultOffset = next;
+                render();
+                return true;
+            });
         }
         if (ctx.hideButton) {
             ['BTN_NEXT_PAGE', 'BTN_SCAN', 'BTN_SYNC'].forEach(function (id) { ctx.hideButton(id); });

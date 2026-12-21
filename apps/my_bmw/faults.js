@@ -10,6 +10,7 @@ const fs = require('fs');
 const path = require('path');
 const { Diag, parseDtcReply, statusInfo, hex } = require('./kit/diag');
 const { ECU } = require('./kit/ecus');
+const { t: translateUI, getLanguage, dict: i18nDict } = require('./kit/i18n');
 const pack = require('./kit/pack');
 const { writeAtomic } = require('./cloud');
 
@@ -32,10 +33,30 @@ const DEMO_SCAN = {
     ecuCount: 23,
     ecus: [
         { addr: 0x61, dtcs: [{ code: '03178A', status: 0x2F }, { code: '031786', status: 0x2F }] },
-        { addr: 0x63, dtcs: [{ code: '031798', status: 0x2F }, { code: 'B7F87B', status: 0x2F }] },
+        { addr: 0x63, dtcs: [{ code: '031798', status: 0x24 }, { code: 'B7F87B', status: 0x2F }] },
         { addr: 0x5D, dtcs: [{ code: '800ABF', status: 0x28 }] },
     ],
 };
+
+function classifyStatus(rawStatus) {
+    const st = typeof rawStatus === 'number' && isFinite(rawStatus) ? (rawStatus & 0xFF) : 0;
+    const active = (st & 0x01) !== 0 || (st & 0x80) !== 0;
+    const pending = !active && (st & 0x04) !== 0;
+    const info = statusInfo(st);
+    let state = 'history';
+    if (st & 0x01) state = 'active';
+    else if (st & 0x80) state = 'lamp';
+    else if (pending) state = 'pending';
+    else if (st & 0x08) state = 'stored';
+    return {
+        status: st,
+        active: active,
+        pending: pending,
+        inMemory: !active,
+        state: state,
+        label: info && info.label ? info.label : '',
+    };
+}
 
 function readJsonSafe(file, fallback) {
     try {
@@ -69,7 +90,7 @@ class FaultScanner {
         this.unitNames = this.db.json('unit_names.json') || {};
         this.hasDb = Object.keys(this.sgbd).length > 0;
         this.ids = readJsonSafe(this.idsFile, {});
-        this.lastScan = readJsonSafe(this.scanFile, null);
+        this.lastScan = this.normalizeScan(readJsonSafe(this.scanFile, null));
         this.diag = null;
         this.diagInit = null;
         this.busy = false;
@@ -86,6 +107,17 @@ class FaultScanner {
         const v = this._variant(addr);
         if (v && this.unitNames[v]) return asciiClean(this.unitNames[v]);
         return ECU[addr] || v || ('ECU 0x' + hex(addr));
+    }
+
+    _localizeName(raw) {
+        if (!raw) return '';
+        if (getLanguage() !== 'ru') return asciiClean(raw);
+        const tr = this.i18nDb.get('ru.json', raw) || translateUI(raw);
+        return asciiClean(tr || raw);
+    }
+
+    ecuNameLocalized(addr) {
+        return this._localizeName(this.ecuName(addr));
     }
 
     describeEn(addr, rawCode) {
@@ -110,7 +142,7 @@ class FaultScanner {
     describeRu(addr, rawCode) {
         const en = this.describeEn(addr, rawCode);
         if (!en) return '';
-        const tr = this.i18nDb.get('ru.json', en);
+        const tr = this.i18nDb.get('ru.json', en) || (i18nDict && i18nDict[en]);
         return asciiClean(tr || en);
     }
 
@@ -127,25 +159,80 @@ class FaultScanner {
         return this.diagInit;
     }
 
+    normalizeScan(scanObj) {
+        if (!scanObj || typeof scanObj !== 'object' || !Array.isArray(scanObj.items)) return null;
+        const self = this;
+        const items = scanObj.items.map(function (it) {
+            if (!it || typeof it !== 'object') return null;
+            const addrHex = String(it.addr || '').trim().toUpperCase().replace(/^0X/, '');
+            const addrNum = /^[0-9A-F]{1,4}$/.test(addrHex) ? parseInt(addrHex, 16) : NaN;
+            const ecuEn = it.ecuEn ? asciiClean(it.ecuEn) : (isFinite(addrNum) ? self.ecuName(addrNum) : asciiClean(it.ecu || ''));
+            const ecuLoc = isFinite(addrNum) ? self.ecuNameLocalized(addrNum) : self._localizeName(ecuEn);
+            const code = String(it.code || '').trim().toUpperCase();
+            if (!code) return null;
+            const cls = typeof it.status === 'number' && isFinite(it.status)
+                ? classifyStatus(it.status)
+                : {
+                    status: 0,
+                    active: !!it.active,
+                    pending: !it.active && !!it.pending,
+                    inMemory: !it.active,
+                    state: it.active ? 'active' : (it.pending ? 'pending' : 'stored'),
+                };
+            return {
+                addr: addrHex || (isFinite(addrNum) ? hex(addrNum) : ''),
+                ecu: ecuLoc || ecuEn,
+                ecuEn: ecuEn,
+                code: code,
+                status: cls.status,
+                state: cls.state,
+                active: cls.active,
+                pending: cls.pending,
+                textEn: it.textEn ? asciiClean(it.textEn) : (isFinite(addrNum) ? self.describeEn(addrNum, code) : ''),
+                textRu: it.textRu ? asciiClean(it.textRu) : (isFinite(addrNum) ? self.describeRu(addrNum, code) : ''),
+            };
+        }).filter(Boolean);
+        items.sort(function (a, b) {
+            return (b.active ? 1 : 0) - (a.active ? 1 : 0) ||
+                (b.pending ? 1 : 0) - (a.pending ? 1 : 0) ||
+                a.addr.localeCompare(b.addr) ||
+                a.code.localeCompare(b.code);
+        });
+        let activeCount = 0;
+        items.forEach(function (it) { if (it.active) activeCount++; });
+        const memoryCount = items.length - activeCount;
+        return {
+            scannedAt: typeof scanObj.scannedAt === 'number' && isFinite(scanObj.scannedAt) ? scanObj.scannedAt : Date.now(),
+            demo: !!scanObj.demo,
+            ecuCount: typeof scanObj.ecuCount === 'number' && isFinite(scanObj.ecuCount) ? scanObj.ecuCount : 0,
+            totalCount: items.length,
+            activeCount: activeCount,
+            memoryCount: memoryCount,
+            items: items,
+        };
+    }
+
     _flatten(scanObj) {
         const self = this;
         const items = [];
         const ecus = scanObj && Array.isArray(scanObj.ecus) ? scanObj.ecus : [];
         ecus.forEach(function (e) {
             const addr = e.addr;
-            const ecuLabel = self.ecuName(addr);
+            const ecuEn = self.ecuName(addr);
+            const ecuLabel = self.ecuNameLocalized(addr);
             const dtcs = Array.isArray(e.dtcs) ? e.dtcs : [];
             dtcs.forEach(function (d) {
-                const st = typeof d.status === 'number' ? d.status : 0;
-                const info = statusInfo(st);
+                const cls = classifyStatus(d.status);
                 const code = String(d.code || '').toUpperCase();
                 items.push({
                     addr: hex(addr),
                     ecu: ecuLabel,
+                    ecuEn: ecuEn,
                     code: code,
-                    status: st,
-                    active: !!info.active,
-                    pending: !!info.pending,
+                    status: cls.status,
+                    state: cls.state,
+                    active: cls.active,
+                    pending: cls.pending,
                     textEn: self.describeEn(addr, code),
                     textRu: self.describeRu(addr, code),
                 });
@@ -159,12 +246,14 @@ class FaultScanner {
         });
         let activeCount = 0;
         items.forEach(function (it) { if (it.active) activeCount++; });
+        const memoryCount = items.length - activeCount;
         return {
             scannedAt: scanObj && scanObj.at ? scanObj.at : Date.now(),
             demo: !!(scanObj && scanObj.demo),
             ecuCount: scanObj && typeof scanObj.ecuCount === 'number' ? scanObj.ecuCount : ecus.length,
             totalCount: items.length,
             activeCount: activeCount,
+            memoryCount: memoryCount,
             items: items,
         };
     }
@@ -253,4 +342,4 @@ class FaultScanner {
     }
 }
 
-module.exports = { FaultScanner, asciiClean };
+module.exports = { FaultScanner, asciiClean, classifyStatus };

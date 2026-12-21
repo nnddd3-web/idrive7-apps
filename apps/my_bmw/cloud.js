@@ -39,7 +39,27 @@ const FALLBACK_CODES = {
     EHOSTUNREACH: 1,
     ENETUNREACH: 1,
     EPIPE: 1,
+    EPROTO: 1,
 };
+
+let MULTI_ECDH_CURVE = null;
+try {
+    if (typeof tls.createSecureContext === 'function') {
+        tls.createSecureContext({ ecdhCurve: 'prime256v1:secp384r1' });
+        MULTI_ECDH_CURVE = 'prime256v1:secp384r1';
+    }
+} catch (e) {
+    MULTI_ECDH_CURVE = null;
+}
+
+function isCertVerifyError(err) {
+    const code = err && err.code ? String(err.code) : '';
+    const msg = err && err.message ? String(err.message) : '';
+    if (/^(CERT_|UNABLE_TO_VERIFY|DEPTH_ZERO_SELF_SIGNED|SELF_SIGNED_CERT|ERR_TLS_CERT_ALTNAME|HOSTNAME_MISMATCH)/i.test(code)) {
+        return true;
+    }
+    return /certificate|altname|self[- ]signed/i.test(msg);
+}
 
 function writeAtomic(file, text) {
     const tmp = file + '.' + process.pid + '.tmp';
@@ -196,6 +216,7 @@ class CloudClient {
             if (isHttps) {
                 options.ca = self.ca;
                 options.rejectUnauthorized = true;
+                if (MULTI_ECDH_CURVE) options.ecdhCurve = MULTI_ECDH_CURVE;
                 if (isOldNode()) options.secureProtocol = 'TLSv1_2_method';
                 if (omitSni) {
                     options.servername = '';
@@ -263,10 +284,13 @@ class CloudClient {
                 res = await this._postOnce(this.endpoint.host, false, bodyStr);
             } catch (e) {
                 const code = e && e.code || '';
-                const canFallback = this.endpoint.ip && this.endpoint.ip !== this.endpoint.host && (FALLBACK_CODES[code] || /timeout/i.test(e && e.message || ''));
+                const msg = e && e.message || '';
+                const canFallback = this.endpoint.ip && this.endpoint.ip !== this.endpoint.host &&
+                    !isCertVerifyError(e) &&
+                    (FALLBACK_CODES[code] || /timeout|EPROTO|handshake failure|unknown protocol/i.test(msg));
                 if (!canFallback) throw e;
                 route = 'ip-fallback';
-                this.log.warn('my_bmw primary host failed (' + (code || e.message) + '), trying IP fallback');
+                this.log.warn('my_bmw primary host failed (' + (code || msg) + '), trying IP fallback');
                 res = await this._postOnce(this.endpoint.ip, true, bodyStr);
             }
 

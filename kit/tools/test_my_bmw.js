@@ -86,8 +86,9 @@ function checkBuildArtifacts() {
     assert(fs.existsSync(path.join(ROOT, 'dist', 'my_bmw', 'source', 'javascript', 'dtc_db.pack')), 'dtc_db.pack missing');
     assert(fs.existsSync(path.join(ROOT, 'dist', 'my_bmw', 'source', 'javascript', 'diagnostic_i18n.pack')), 'diagnostic_i18n.pack missing');
 
-    // Verify FaultScanner resolves 61:03178A in Russian from staged files
-    const { FaultScanner } = require(path.join(ROOT, 'dist', 'my_bmw', 'source', 'javascript', 'faults.js'));
+    // Verify FaultScanner resolves 61:03178A in Russian, classifies UDS status bits,
+    // translates ECU names, and upgrades legacy v1.0.0 my_bmw_last_scan.json on load.
+    const { FaultScanner, classifyStatus } = require(path.join(ROOT, 'dist', 'my_bmw', 'source', 'javascript', 'faults.js'));
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mybmw_flt_'));
     try {
         const fsObj = new FaultScanner({ signals: null, dataDir: tmp });
@@ -95,6 +96,44 @@ function checkBuildArtifacts() {
         const ru = fsObj.describeRu(0x61, '03178A');
         assert(en.length > 0, 'expected English description for 61:03178A');
         assert(ru.length > 0, 'expected Russian description for 61:03178A');
+
+        assert.strictEqual(classifyStatus(0x2F).active, true);
+        assert.strictEqual(classifyStatus(0x2F).state, 'active');
+        assert.strictEqual(classifyStatus(0x24).active, false);
+        assert.strictEqual(classifyStatus(0x24).pending, true);
+        assert.strictEqual(classifyStatus(0x24).state, 'pending');
+        assert.strictEqual(classifyStatus(0x28).active, false);
+        assert.strictEqual(classifyStatus(0x28).pending, false);
+        assert.strictEqual(classifyStatus(0x28).state, 'stored');
+        assert.strictEqual(fsObj.ecuNameLocalized(0x12), 'Двигатель DME');
+        assert.strictEqual(fsObj.ecuNameLocalized(0x37), 'Аудио RAM');
+
+        // Legacy v1.0.0 scan file had active:false / pending:false even for 0x2F
+        const legacy = {
+            scannedAt: 1700000000000,
+            demo: false,
+            ecuCount: 23,
+            totalCount: 3,
+            activeCount: 0,
+            items: [
+                { addr: '12', ecu: 'DME engine', code: '302600', status: 0x2F, active: false, pending: false, textEn: 'Coding error', textRu: 'Ошибка кодирования' },
+                { addr: '37', ecu: 'RAM audio', code: '023703', status: 0x24, active: false, pending: false, textEn: 'SWT check', textRu: 'Проверка SWT' },
+                { addr: '5D', ecu: 'KAFAS camera', code: '800ABF', status: 0x28, active: false, pending: false, textEn: 'Obscured', textRu: 'Зона обзорности' },
+            ],
+        };
+        fs.writeFileSync(path.join(tmp, 'my_bmw_last_scan.json'), JSON.stringify(legacy), 'utf8');
+        const fsLoaded = new FaultScanner({ signals: null, dataDir: tmp });
+        const snap = fsLoaded.snapshot();
+        assert.strictEqual(snap.activeCount, 1, 'legacy 0x2F must upgrade to activeCount=1');
+        assert.strictEqual(snap.memoryCount, 2, 'legacy 0x24 + 0x28 must upgrade to memoryCount=2');
+        assert.strictEqual(snap.items[0].code, '302600');
+        assert.strictEqual(snap.items[0].active, true);
+        assert.strictEqual(snap.items[0].ecu, 'Двигатель DME');
+        assert.strictEqual(snap.items[1].code, '023703');
+        assert.strictEqual(snap.items[1].pending, true);
+        assert.strictEqual(snap.items[1].ecu, 'Аудио RAM');
+        assert.strictEqual(snap.items[2].code, '800ABF');
+        assert.strictEqual(snap.items[2].state, 'stored');
         console.log('ok   build.py ru artifacts + FaultScanner (61:03178A -> "' + ru + '")');
     } finally {
         fs.rmSync(tmp, { recursive: true, force: true });

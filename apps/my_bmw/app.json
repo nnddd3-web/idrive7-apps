@@ -2,7 +2,7 @@
   "id": "my_bmw",
   "title": "My BMW",
   "description": "Personal My BMW cloud companion: weather, fuel range, 12V battery, TPMS, CBS service, read-only ECU fault scan and sync to your private iPhone PWA via VPS",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "vendor": "custom",
   "loggingId": "OAA7",
   "iconGlyph": "gauge",
