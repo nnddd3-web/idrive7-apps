@@ -149,6 +149,88 @@ function checkBuildArtifacts() {
     execFileSync('python3', ['kit/tools/build.py', '--preview-only', '--language', 'ru', 'my_bmw'], { cwd: ROOT, stdio: 'pipe' });
 }
 
+function checkDieselDecoders() {
+    const D = require(path.join(ROOT, 'dist', 'my_bmw', 'source', 'javascript', 'diesel.js'));
+    const { ReadOnlyDiag, check } = require(path.join(ROOT, 'dist', 'my_bmw', 'source', 'javascript', 'kit', 'readonly-diag.js'));
+
+    // Verify ReadOnlyDiag strictly blocks non-read services
+    assert.throws(() => check(0x12, 0x10, [0x03], false));
+    assert.throws(() => check(0x12, 0x14, [0xFF, 0xFF, 0xFF], false));
+    assert.throws(() => check(0x12, 0x2E, [0x44, 0xBE, 0x00, 0x00], false));
+    assert.throws(() => check(0x12, 0x31, [0x01, 0x00, 0x00], false));
+    assert.throws(() => check(0x12, 0x3E, [0x00], false));
+    assert.doesNotThrow(() => check(0x12, 0x22, [0x44, 0xBE], false));
+    assert(typeof ReadOnlyDiag === 'function');
+
+    // DPF: 0x44BE soot mass (raw 957 -> 14.6 g), 0x44BF distance in meters (310000 -> 310 km)
+    const sootBuf = Buffer.from([0x62, 0x44, 0xBE, 0x03, 0xBD]); // 957 * 0.01525902 = 14.60
+    assert.strictEqual(D.decodeDpfDid(0x44BE, sootBuf).sootG, 14.6);
+    assert.strictEqual(D.decodeDpfDid(0x44BE, Buffer.from([0x62, 0x44, 0xBE, 0xFF, 0xFF])), null);
+    const distBuf = Buffer.alloc(7);
+    distBuf[0] = 0x62; distBuf[1] = 0x44; distBuf[2] = 0xBF;
+    distBuf.writeUInt32BE(310000, 3);
+    assert.strictEqual(D.decodeDpfDid(0x44BF, distBuf).sinceKm, 310);
+
+    // Active regen classification
+    assert.strictEqual(D.deriveRegenState({ pid8b: 0, egtDpfC: 295, egtCatC: 310, regenReq: 0, regenLock: 0, sootG: 14.6 }).regenState, 'idle');
+    assert.strictEqual(D.deriveRegenState({ pid8b: 1, egtDpfC: 615, egtCatC: 600, regenReq: 1, regenLock: 0, sootG: 25.0 }).regenActive, true);
+    assert.strictEqual(D.deriveRegenState({ pid8b: 0, egtDpfC: 300, egtCatC: 310, regenReq: 0, regenLock: 1, sootG: 25.0 }).regenState, 'blocked');
+    assert.strictEqual(D.deriveRegenState({ pid8b: 0, egtDpfC: 300, egtCatC: 310, regenReq: 0, regenLock: 0, sootG: 24.5 }).regenState, 'requested');
+
+    // B47 offset-binary injectors (0x5591: 0x7FFF -> 0.00 mg/stroke, 32743 -> -0.24 mg/stroke)
+    const injZero = Buffer.from([0x62, 0x55, 0x91, 0x7F, 0xFF]);
+    assert.strictEqual(D.decodeB47Did(0x5591, injZero).injMg, 0);
+    const injNeg = Buffer.alloc(5);
+    injNeg[0] = 0x62; injNeg[1] = 0x55; injNeg[2] = 0x91;
+    injNeg.writeUInt16BE(32743, 3);
+    assert.strictEqual(D.decodeB47Did(0x5591, injNeg).injMg, -0.24);
+    assert.strictEqual(D.decodeB47Did(0x5591, Buffer.from([0x62, 0x55, 0x91, 0xFF, 0xFF])), null);
+
+    // IBS: 0x40B5 SOH (26870 * 0.00305176 = 82%), 0x40AE sleep current (14 mA)
+    const sohBuf = Buffer.alloc(5);
+    sohBuf[0] = 0x62; sohBuf[1] = 0x40; sohBuf[2] = 0xB5;
+    sohBuf.writeInt16BE(26870, 3);
+    assert.strictEqual(D.decodeIbsDid(0x40B5, sohBuf).sohPct, 82);
+    assert.strictEqual(D.decodeIbsDid(0x40AE, Buffer.from([0x62, 0x40, 0xAE, 14])).sleepMa, 14);
+
+    // ZF 8HP (GSZFBCE): 0x6000 ATF u8-40, 0x413A & 0x4140 LITTLE-ENDIAN signed 5x int16
+    assert.strictEqual(D.decodeZf8hpDid(0x6000, Buffer.from([0x62, 0x60, 0x00, 118])).atfTempC, 78);
+    assert.strictEqual(D.decodeZf8hpDid(0x6000, Buffer.from([0x62, 0x60, 0x00, 118, 0])), null); // wrong length rejected
+    const kpf = Buffer.alloc(13);
+    kpf[0] = 0x62; kpf[1] = 0x41; kpf[2] = 0x3A;
+    [-45, 32, -18, 74, -12].forEach((v, i) => kpf.writeInt16LE(v, 3 + i * 2));
+    assert.deepStrictEqual(D.decodeZf8hpDid(0x413A, kpf).fillPressMbar, [-45, 32, -18, 74, -12]);
+    assert.strictEqual(D.decodeZf8hpDid(0x413A, kpf.slice(0, 11)), null); // wrong length rejected
+    const ksf = Buffer.alloc(13);
+    ksf[0] = 0x62; ksf[1] = 0x41; ksf[2] = 0x40;
+    [-6, 8, -4, 11, 3].forEach((v, i) => ksf.writeInt16LE(v, 3 + i * 2));
+    assert.deepStrictEqual(D.decodeZf8hpDid(0x4140, ksf).fillTimeMs, [-6, 8, -4, 11, 3]);
+
+    // xDrive LMV_G11: 0xDFE8 angle & status, 0x4004 temp & work
+    const dfe8 = Buffer.alloc(17);
+    dfe8[0] = 0x62; dfe8[1] = 0xDF; dfe8[2] = 0xE8;
+    dfe8.writeUInt16BE(1, 3);
+    dfe8.writeInt16BE(Math.round(17.2 / 0.015625), 5);
+    dfe8.writeInt16BE(Math.round(18.6 / 0.015625), 7);
+    dfe8.writeUInt32BE(28, 13);
+    const xd = D.decodeXdriveDid(0xDFE8, dfe8);
+    assert.strictEqual(xd.calOk, true);
+    assert(Math.abs(xd.wearDeltaDeg - 1.4) < 0.05, 'unexpected wear delta: ' + xd.wearDeltaDeg);
+    assert.strictEqual(xd.calCount, 28);
+
+    // SCR03 (2B) vs SCR04 (4B) D2E9 range decoding
+    const scr03 = Buffer.alloc(5);
+    scr03[0] = 0x62; scr03[1] = 0xD2; scr03[2] = 0xE9;
+    scr03.writeUInt16BE(9500, 3);
+    assert.strictEqual(D.decodeScrDid(0xD2E9, scr03).rangeKm, 9500);
+    const scr04 = Buffer.alloc(7);
+    scr04[0] = 0x62; scr04[1] = 0xD2; scr04[2] = 0xE9;
+    scr04.writeUInt32BE(95000, 3);
+    assert.strictEqual(D.decodeScrDid(0xD2E9, scr04).rangeKm, 9500);
+
+    console.log('ok   UDS 0x22 diesel decoders (DPF/B47/IBS/ZF8HP A-E LE/xDrive/SCR03-04) + read-only guard');
+}
+
 function getFreePort() {
     return new Promise((resolve, reject) => {
         const srv = net.createServer();
@@ -241,6 +323,7 @@ async function checkCloudIntegration() {
             city: 'nn',
             telemetry: { odo: 50000, rangeKm: 420, fuelL: 35, soc12: 81 },
             faults: { scannedAt: 1000, ecuCount: 23, totalCount: 1, activeCount: 1, items: [{ addr: '61', ecu: 'ATM', code: '03178A', status: 0x0D, active: true, textRu: 'Тест WBA5V71050FH50831' }] },
+            diesel: require(path.join(ROOT, 'dist', 'my_bmw', 'source', 'javascript', 'diesel.js')).DEMO_DIESEL,
         });
         assert.strictEqual(r2.ok, true);
         assert.strictEqual(r2.paired, true);
@@ -249,6 +332,10 @@ async function checkCloudIntegration() {
         const st = await httpJson('GET', base + '/api/v1/pwa/state', undefined, { Cookie: cookie });
         assert.strictEqual(st.status, 200);
         assert.strictEqual(st.data.telemetry.rangeKm, 420);
+        assert.strictEqual(st.data.diesel.dpf.sootG, 14.6);
+        assert.strictEqual(st.data.diesel.zf8hp.packs.length, 5);
+        assert.strictEqual(st.data.diesel.zf8hp.packs[0].pack, 'A');
+        assert.strictEqual(st.data.diesel.zf8hp.packs[4].pack, 'E');
         assert.strictEqual(st.data.drives.length, 1);
         assert(!JSON.stringify(st.data).includes('WBA5V71050FH50831'), 'VIN must never be stored');
         console.log('ok   end-to-end CloudClient <-> mybmw-cloud integration');
@@ -263,6 +350,7 @@ async function checkCloudIntegration() {
     checkNode8Syntax();
     checkCyrillicGlyphs();
     checkBuildArtifacts();
+    checkDieselDecoders();
     if (process.argv.includes('--integration')) {
         await checkCloudIntegration();
     } else {

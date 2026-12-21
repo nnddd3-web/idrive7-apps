@@ -210,7 +210,7 @@ class CloudClient {
                     'Content-Length': buf.length,
                     'Host': self.endpoint.servername || self.endpoint.host,
                     'Authorization': 'Bearer ' + self.pairCode(),
-                    'User-Agent': 'MyBMW-iDrive7/1.0',
+                    'User-Agent': 'MyBMW-iDrive7/1.1',
                 },
             };
             if (isHttps) {
@@ -274,6 +274,7 @@ class CloudClient {
                 city: payload.city || 'nn',
                 telemetry: payload.telemetry || null,
                 faults: payload.faults || null,
+                diesel: payload.diesel || null,
                 drives: batchDrives,
             }, null);
             const bodyStr = JSON.stringify(cleanPayload);
