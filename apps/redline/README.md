@@ -227,6 +227,32 @@ missing falls back to Ubuntu.
 - **Shake on the limiter** (off by default): the whole picture jitters a couple of pixels while
   the bar, lights and gear flash red.
 
+**M Mode on the iDrive 7 M5** (experimental)
+
+In Settings, turn on *Show on HUD* and *Enable M mode in HUD*.
+M Mode is off by default. Turning it off hides its tab and keeps your layout for later.
+Open *HUD looks → M Mode* to configure BMW M MODE SPORT and TRACK together.
+
+- **Don't show** (default) removes all of Redline's HUD layers.
+  If you gave Cluster functions' map priority, Redline still yields to it.
+- **Custom** keeps BMW's tachometer and adds the Redline widgets you choose.
+  Indicators and tyres use your driving profile's settings until you override them.
+  Indicators start to the right of BMW's speed display. Directions use your usual
+  navigation setting and take priority over tyres.
+- *Readouts* adds boost, oil, coolant and intake air temperature independently.
+  *Alerts* can temporarily replace readouts with shift grades, downshift arrows,
+  knock warnings or launch times. Readouts and alerts start off.
+- Select a widget in *Place* or tap it in the preview to move and resize it.
+  *Fine steps* changes movement from ten pixels to one. *Reset* restores the
+  selected widget's position and size. Tyres and directions share a position.
+
+The simulated BMW tachometer, gear and speed are only positioning guides.
+
+ROAD restores the usual driving profile. The M MODE button changes the display
+independently of the engine setting. Redline listens to MDrive display events
+and checks the live cluster renderer for the current layout. Until a recognized
+M view is reported, the usual profile applies. The manual test pattern is separate.
+
 **Sport and Comfort** (two HUD setups): on cars that report M Setup's engine setting through
 `MDrive.controlDisplayMSystems`, Engine Comfort, Sport and Sport+ select the corresponding HUD setup (whichever of it and the driving mode
 changed last counts).
@@ -352,7 +378,7 @@ At most four readouts fit the row; past that the last one gives way.
 | Readouts: a place of their own | off by default; on the layouts with a readouts row (Standard, Vector arcade, 80s digital dash, VFD glow) and on Ramp (its readout under the gear and its list on the right become one row, in Ramp's cream; the gear stays): the readouts (and the shift grade) leave the gauge and get their own size (50–200 %) and position, so a big gauge (G80-sized shift lights over BMW's rev bar) no longer puts the boost on the gear (issue #325). At 100 % and no move they sit where they were in the gauge. The directions and the indicators keep clear of them |
 
 *HUD looks → Place* has each part's size and position in one place: pick *Gauge*, *Readouts*, *Indicators* or
-*Directions*; the preview shows the whole HUD picture with every part where it goes, the one you edit outlined. Every part's size and place is each setup's own (Sport, Comfort, Hybrid), the directions' corner too (2.1.34).
+*Directions*; the preview shows the whole HUD picture with every part where it goes, the one you edit outlined. Every part's size and place is each setup's own (Sport, Comfort, Hybrid), the directions' corner too (2.1.34), and their size (2.2.2, #345: 50 to 200 %, the street names bigger to read).
 
 ### Directions (experimental)
 
@@ -432,7 +458,7 @@ glass's edge. Checked for every size and position the settings allow.
   units). With lanes on the second line, the small arrow sits after the distance.
 - **Settings:** *Directions on the HUD*: **While a route runs** (default) / **Near turns** (under 1 km, and
   whenever there are lanes) / **Off** (as before 2.0: Redline keeps the HUD, BMW's card stays hidden).
-  Under *Advanced*: *Directions left / right* and *up / down* (px from the corner). The test pattern shows a sample
+  Under *Advanced*: *Directions: size* (50 to 200 %), *Directions left / right* and *up / down* (px from the corner). The test pattern shows a sample
   turn where they go.
 - A picture, like the rest of the HUD since 1.16.7 (no GPU drawing). It is redrawn only when what it shows
   changes (the distance counting down), and only the changed part is sent.
@@ -852,6 +878,10 @@ Useful lines:
 | `main.js` | The app: the screen pages, settings, scoring, and the wiring of everything below |
 | `iat.js` | The intake air temperature for the Tach page, from the engine unit while that page shows |
 | `hud.js` | The HUD layer: connect, pace, smooth the rpm, decide what to show (readouts, grade, peak), send; `shiftCue()` (shared with the screen); the test pattern |
+| `m-mode.js` | M5 M MODE display events and cluster slot recognition for HUD visibility |
+| `m-layout.js` | M Mode widget settings, placement and readouts |
+| `m-studio.js` | M Mode controls on the HUD looks tab |
+| `m-tach.js` | Simulated BMW tachometer, gear and speed for the layout preview |
 | `hud-draw.js` | Drawing the HUD image: the six layouts, the palettes, 7-segment digits, lights, bar and bar graph, readouts, grade burst, shake, downshift arrows; the cached static layer |
 | `hud-theme.js` | What the HUD drawing files share: the grade colours, the grade burst's timing, label fitting |
 | `nav.js` | Directions, the data: decodes the route events, `conclusiveDart` and the lanes into the next turn; freshness (3 s) and giving way to BMW's card |

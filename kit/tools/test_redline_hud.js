@@ -29,7 +29,7 @@ const tally = TH.counter(), ok = tally.ok;
 const spec = JSON.parse(fs.readFileSync(path.join(APP, 'app.json'), 'utf8'));
 const declared = {};
 spec.settings.forEach((s) => { if (s.key) declared[s.key] = s; });
-const src = ['hud.js', 'hud-draw.js', 'main.js', 'hud-tyres.js', 'tyres.js', 'hud-signals.js'].map((f) => fs.readFileSync(path.join(APP, f), 'utf8')).join('\n');
+const src = ['hud.js', 'hud-draw.js', 'main.js', 'hud-tyres.js', 'tyres.js', 'hud-signals.js', 'm-layout.js', 'm-studio.js'].map((f) => fs.readFileSync(path.join(APP, f), 'utf8')).join('\n');
 const used = {};
 src.replace(/settings\.(?:get|set)\('(hud[A-Za-z]*)'/g, (m, k) => { used[k] = true; return m; });
 src.replace(/on\('(hud[A-Za-z]*)'\)/g, (m, k) => { used[k] = true; return m; });
@@ -598,6 +598,16 @@ for (let t = 0; t < Hud.DEMO_MS * 3; t += 37) {
                 for (let i = 1; i <= 10; i++) { ta = at0 + i * 645; ma('DAUER_BLINKEN_LINKS_EIN', 'DAUERBLINKEN_LINKS'); ta += 80; ma('DAUER_BLINKEN_LINKS_EIN', 'DAUERBLINKEN_LINKS'); }
                 ok(!ba.value().fast && Math.abs(ba.value().periodMs - 645) <= 3 && ba.value().edges === 11, 'changes with their echoes: no half beat (' + ba.value().edges + ' edges, ' + ba.value().periodMs + ' ms, fast ' + ba.value().fast + ')');
             }
+            // #346 (a G23): the signal and its ~80 ms echo once, then nothing: the arrow keeps blinking on its own
+            {
+                let tg = 90000; const bg = HS.start({ now: () => tg }), hg = bg.handlers()['de.bmw.body.Light'];
+                const mg = () => hg.StatusFunctionsIndicators2({ controlIndicateDirection: 'DAUER_BLINKEN_RECHTS_EIN', activeFunctionIndicateDirection: 'DAUERBLINKEN_RECHTS' });
+                hg.StatusFunctionsIndicators({ activeFunctionIndicateDirection: 'DAUERBLINKEN_RECHTS' }); mg(); const tg0 = tg; tg += 80; mg();
+                const stg = HS.styleOf(settingsOf()), lit = [];
+                for (let k = 1; k <= 6; k++) lit.push(HS.viewOf(bg.value(), tg0 + k * HS.BLINK_MS + 100, stg).right && !HS.viewOf(bg.value(), tg0 + k * HS.BLINK_MS + HS.BLINK_MS / 2 + 100, stg).right);
+                ok(lit.every(Boolean), 'signal and echo once (#346): the arrow keeps blinking (' + lit.join(',') + ')');
+                ok(bg.value().offs === 0, 'signal and echo once (#346): the echo is no lamp-off');
+            }
             // a silent car: the log counts the repeats (none)
             const l8 = []; let t8 = 0; const b8 = HS.start({ log: { info: (l) => l8.push(l) }, now: () => t8 });
             b8.handlers()['de.bmw.body.Light'].StatusFunctionsIndicators({ activeFunctionIndicateDirection: 'DAUERBLINKEN_LINKS' });
@@ -693,6 +703,14 @@ for (let t = 0; t < Hud.DEMO_MS * 3; t += 37) {
         const sp = Hud.navPlaceOf(Hud.profileView(cs, Hud.profileOf('sport', cs))), cf = Hud.navPlaceOf(Hud.profileView(cs, Hud.profileOf('comfort', cs)));
         ok(Hud.PROFILE_KEYS.indexOf('hudNavX') >= 0 && cf.x === sp.x - 100 && cf.y === sp.y - 40, 'the directions: Comfort\'s own place, Sport\'s kept (' + sp.x + ',' + sp.y + ' / ' + cf.x + ',' + cf.y + ')');
     }
+    // and their size, each setup's own too (#345): Comfort's bigger, Sport's as it was
+    {
+        const cs = S({ hudComfortMode: 'own', hudComfortSetup: { hudNavSize: 150 } });
+        const sp = Hud.navPlaceOf(Hud.profileView(cs, Hud.profileOf('sport', cs))), cf = Hud.navPlaceOf(Hud.profileView(cs, Hud.profileOf('comfort', cs)));
+        // (bigger, it may not fit the corner beside the gauge: the next clear place, as with the gauge moved there)
+        ok(Hud.PROFILE_KEYS.indexOf('hudNavSize') >= 0 && sp.w === 200 && sp.h === 76 && cf.w === 300 && cf.h === 114, 'the directions: Comfort\'s own size, Sport\'s kept (' + JSON.stringify(sp) + ' / ' + JSON.stringify(cf) + ')');
+        ok(Hud.navPlaceOf(S({ hudNavSize: 9999 })).w === 400 && Hud.navPlaceOf(S({ hudNavSize: 'x' })).w === 200, 'the directions\' size: kept 50 to 200 %');
+    }
     ok(declared.hudRoApart.when.hudStyle.join() === D.RO_STYLES.join() && declared.hudRoSize.steps[0] === 50 && declared.hudRoSize.steps.slice(-1)[0] === 200, 'Settings: on those layouts, 50 to 200 %');
 }
 
@@ -726,7 +744,8 @@ for (let t = 0; t < Hud.DEMO_MS * 3; t += 37) {
     // and Settings' top level is short: the HUD's details are behind "All HUD options here"
     // (a row only some cars get, as In Hybrid / Electric on a plug-in hybrid, isn't counted)
     const top = spec.settings.filter((s) => !s.group && !s.hidden && !(s.when && (s.when.hudHybridSeen || s.when.hudTyresSeen)));
-    ok(top.length <= 6, 'Settings top level has ' + top.length + ' rows besides the groups: ' + top.map((s) => s.key).join(', '));
+    ok(top.some((s) => s.key === 'hudMEnabled' && s.default === false), 'M Mode opt-in is available without advanced settings');
+    ok(top.filter((s) => s.key !== 'hudMEnabled').length <= 6, 'Settings top level has ' + top.length + ' rows besides the groups: ' + top.map((s) => s.key).join(', '));
     spec.settings.filter((s) => /^HUD: /.test(s.group || '')).forEach((s) => ok(s.when && s.when.hudAll && s.when.hudAll[0] === true, s.key + ' shows in Settings without "All HUD options here"'));
 }
 
