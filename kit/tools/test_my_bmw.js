@@ -338,7 +338,51 @@ async function checkCloudIntegration() {
         assert.strictEqual(st.data.diesel.zf8hp.packs[4].pack, 'E');
         assert.strictEqual(st.data.drives.length, 1);
         assert(!JSON.stringify(st.data).includes('WBA5V71050FH50831'), 'VIN must never be stored');
-        console.log('ok   end-to-end CloudClient <-> mybmw-cloud integration');
+
+        // Verify real OpenSSL EPROTO -> sealed AES-256-GCM fallback end-to-end
+        const fakeDpiPort = await getFreePort();
+        const fakeDpi = net.createServer((sock) => {
+            sock.once('data', () => {
+                // Non-TLS plaintext reply triggers real OpenSSL EPROTO on https client
+                sock.end('HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n');
+            });
+        });
+        await new Promise((resolve) => fakeDpi.listen(fakeDpiPort, '127.0.0.1', resolve));
+        try {
+            const sealedClient = new CloudClient({
+                dataDir: tmpCar,
+                endpoint: {
+                    proto: 'https',
+                    host: '127.0.0.1',
+                    ip: '127.0.0.1',
+                    port: fakeDpiPort,
+                    altPort: false,
+                    sealedPort: port,
+                    path: '/mybmw/api/v1/car/sync',
+                    sealedPath: '/mybmw/api/v1/car/sync-sealed',
+                    servername: '127.0.0.1',
+                },
+            });
+            // Keep same paired device auth as client
+            sealedClient.auth = client.auth;
+            sealedClient.enqueueDrive({ driveId: 'drv_fallback_1', start: 3000, end: 4000, km: 4.5, secs: 300, vAvg: 54, odo: 50010 });
+            const rf = await sealedClient.sync({
+                city: 'nn',
+                telemetry: { odo: 50010, rangeKm: 415, fuelL: 34, soc12: 83 },
+            });
+            assert.strictEqual(rf.ok, true, 'sealed fallback must succeed after EPROTO');
+            assert.strictEqual(rf.paired, true);
+            assert.strictEqual(rf.route, 'sealed-80', 'expected sealed-80 route, got ' + rf.route);
+            assert.strictEqual(sealedClient.queue.length, 0, 'drive queue must drain via sealed route');
+
+            const st2 = await httpJson('GET', base + '/api/v1/pwa/state', undefined, { Cookie: cookie });
+            assert.strictEqual(st2.data.telemetry.odo, 50010);
+            assert.strictEqual(st2.data.telemetry.rangeKm, 415);
+        } finally {
+            fakeDpi.close();
+        }
+
+        console.log('ok   end-to-end CloudClient <-> mybmw-cloud integration (incl. EPROTO -> sealed AES-256-GCM)');
     } finally {
         proc.kill();
         fs.rmSync(tmpSrv, { recursive: true, force: true });

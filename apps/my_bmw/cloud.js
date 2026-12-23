@@ -1,12 +1,13 @@
 'use strict';
 /**
- * cloud.js - Secure HTTPS sync client for My BMW cloud backend (Node.js 8 compatible).
+ * cloud.js - Secure multi-route HTTPS/AEAD sync client for My BMW cloud backend (Node.js 8 compatible).
  *
  *   - Generates & persists random deviceId.deviceSecret in ctx.dataDir/my_bmw_auth.json
  *   - Zero secrets committed in git; pairing happens via QR code -> owner PWA
- *   - Primary TLS 1.2+ to mybmw.104-128-131-170.sslip.io with strict X.509 CA verification
- *     (ISRG Root X1 + X2 from certs.js); automatic fallback to VPS IP 104.128.131.170
- *     with Host header + explicit SAN checkServerIdentity if DNS/SNI fails.
+ *   - Primary TLS 1.2+ to mybmw.104-128-131-170.sslip.io:443 with strict X.509 CA verification
+ *     (ISRG Root X1 + X2 from certs.js); automatic anti-DPI cascade:
+ *       https-443 -> https-8443 -> https-ip-8443 -> https-ip-443 -> sealed-80 (AES-256-GCM)
+ *   - Never falls back on X.509 certificate verification errors (rejectUnauthorized: true always)
  *   - Bounded Store-and-Forward drive queue (my_bmw_queue.json) + cached weather.
  */
 const crypto = require('crypto');
@@ -22,12 +23,16 @@ const DEFAULT_ENDPOINT = {
     host: 'mybmw.104-128-131-170.sslip.io',
     ip: '104.128.131.170',
     port: 443,
+    altPort: 8443,
+    sealedPort: 80,
     path: '/mybmw/api/v1/car/sync',
+    sealedPath: '/mybmw/api/v1/car/sync-sealed',
     servername: 'mybmw.104-128-131-170.sslip.io',
 };
 
 const MAX_QUEUE = 50;
-const REQUEST_TIMEOUT_MS = 8000;
+const REQUEST_TIMEOUT_MS = 5500;
+const FALLBACK_STICKY_MS = 10 * 60 * 1000;
 const VIN_RE = /\b[A-HJ-NPR-Z0-9]{17}\b/g;
 const SKIP_VIN_KEYS = { deviceId: 1, deviceSecret: 1, driveId: 1 };
 const FALLBACK_CODES = {
@@ -52,6 +57,17 @@ try {
     MULTI_ECDH_CURVE = null;
 }
 
+let BROWSER_CIPHERS = null;
+try {
+    const cand = 'ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:AES128-GCM-SHA256:AES256-GCM-SHA384:ECDHE-RSA-AES128-SHA256:ECDHE-RSA-AES256-SHA384';
+    if (typeof tls.createSecureContext === 'function') {
+        tls.createSecureContext({ ciphers: cand });
+        BROWSER_CIPHERS = cand;
+    }
+} catch (e) {
+    BROWSER_CIPHERS = null;
+}
+
 function isCertVerifyError(err) {
     const code = err && err.code ? String(err.code) : '';
     const msg = err && err.message ? String(err.message) : '';
@@ -59,6 +75,16 @@ function isCertVerifyError(err) {
         return true;
     }
     return /certificate|altname|self[- ]signed/i.test(msg);
+}
+
+function formatNetError(err) {
+    const code = err && err.code ? String(err.code) : '';
+    const msg = err && err.message ? String(err.message) : '';
+    if (code === 'EPROTO' && msg) {
+        const m = /ssl routines:[^:]*:([^:]+)$/i.exec(msg) || /(handshake failure|unknown protocol|wrong version number|tlsv1 alert [a-z ]+|sslv3 alert [a-z ]+)/i.exec(msg);
+        if (m) return 'EPROTO: ' + m[1].trim();
+    }
+    return code || msg || 'network_error';
 }
 
 function writeAtomic(file, text) {
@@ -113,6 +139,7 @@ class CloudClient {
         this.lastSyncAt = typeof savedState.lastSyncAt === 'number' ? savedState.lastSyncAt : 0;
         this.lastError = typeof savedState.lastError === 'string' ? savedState.lastError : '';
         this.lastRoute = typeof savedState.lastRoute === 'string' ? savedState.lastRoute : '';
+        this.lastFallbackAt = typeof savedState.lastFallbackAt === 'number' ? savedState.lastFallbackAt : 0;
         this.busy = false;
         this.ca = this.endpoint.proto === 'https' ? getCaBundle() : null;
     }
@@ -133,6 +160,7 @@ class CloudClient {
         this.auth = next;
         this.paired = false;
         this.lastError = '';
+        this.lastFallbackAt = 0;
         try {
             writeAtomic(this.authFile, JSON.stringify(next));
             this._saveState();
@@ -149,6 +177,7 @@ class CloudClient {
                 lastSyncAt: this.lastSyncAt,
                 lastError: this.lastError,
                 lastRoute: this.lastRoute,
+                lastFallbackAt: this.lastFallbackAt,
             }));
         } catch (e) {
             this.log.warn('my_bmw state save: ' + (e && e.message || e));
@@ -194,39 +223,16 @@ class CloudClient {
         this._saveQueue();
     }
 
-    _postOnce(targetHost, omitSni, bodyStr) {
-        const self = this;
+    _rawPost(mod, options, bodyStr) {
         return new Promise(function (resolve, reject) {
-            const isHttps = self.endpoint.proto === 'https';
-            const mod = isHttps ? https : http;
             const buf = Buffer.from(bodyStr, 'utf8');
-            const options = {
-                hostname: targetHost,
-                port: self.endpoint.port,
-                path: self.endpoint.path,
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'Content-Length': buf.length,
-                    'Host': self.endpoint.servername || self.endpoint.host,
-                    'Authorization': 'Bearer ' + self.pairCode(),
-                    'User-Agent': 'MyBMW-iDrive7/1.1',
-                },
-            };
-            if (isHttps) {
-                options.ca = self.ca;
-                options.rejectUnauthorized = true;
-                if (MULTI_ECDH_CURVE) options.ecdhCurve = MULTI_ECDH_CURVE;
-                if (isOldNode()) options.secureProtocol = 'TLSv1_2_method';
-                if (omitSni) {
-                    options.servername = '';
-                    options.checkServerIdentity = function (host, cert) {
-                        return tls.checkServerIdentity(self.endpoint.servername || self.endpoint.host, cert);
-                    };
-                } else {
-                    options.servername = self.endpoint.servername || self.endpoint.host;
-                }
-            }
+            options.method = 'POST';
+            options.agent = false;
+            options.headers = Object.assign({}, options.headers || {}, {
+                'Content-Type': 'application/json',
+                'Content-Length': buf.length,
+                'User-Agent': 'MyBMW-iDrive7/1.1.1',
+            });
 
             let settled = false;
             const done = function (err, res) {
@@ -265,6 +271,144 @@ class CloudClient {
         });
     }
 
+    _postOnce(targetHost, omitSni, bodyStr, targetPort, isHttpsOverride) {
+        const isHttps = isHttpsOverride !== undefined ? !!isHttpsOverride : (this.endpoint.proto === 'https');
+        const mod = isHttps ? https : http;
+        const self = this;
+        const options = {
+            hostname: targetHost,
+            port: targetPort || this.endpoint.port,
+            path: this.endpoint.path,
+            headers: {
+                'Host': this.endpoint.servername || this.endpoint.host,
+                'Authorization': 'Bearer ' + this.pairCode(),
+            },
+        };
+        if (isHttps) {
+            options.ca = this.ca;
+            options.rejectUnauthorized = true;
+            if (MULTI_ECDH_CURVE) options.ecdhCurve = MULTI_ECDH_CURVE;
+            if (BROWSER_CIPHERS) options.ciphers = BROWSER_CIPHERS;
+            options.ALPNProtocols = ['http/1.1'];
+            if (isOldNode()) options.secureProtocol = 'TLSv1_2_method';
+            if (omitSni) {
+                options.servername = '';
+                options.checkServerIdentity = function (host, cert) {
+                    return tls.checkServerIdentity(self.endpoint.servername || self.endpoint.host, cert);
+                };
+            } else {
+                options.servername = this.endpoint.servername || this.endpoint.host;
+            }
+        }
+        return this._rawPost(mod, options, bodyStr);
+    }
+
+    _sealedKeys() {
+        const secretHash = crypto.createHash('sha256').update(this.auth.deviceSecret, 'utf8').digest('hex');
+        const c2sKey = crypto.createHash('sha256').update('mybmw-sealed-c2s-v1:' + secretHash, 'utf8').digest();
+        const s2cKey = crypto.createHash('sha256').update('mybmw-sealed-s2c-v1:' + secretHash, 'utf8').digest();
+        return { c2sKey: c2sKey, s2cKey: s2cKey };
+    }
+
+    async _postSealedOnce(targetHost, targetPort, bodyStr) {
+        const keys = this._sealedKeys();
+        const iv = crypto.randomBytes(12);
+        const ivHex = iv.toString('hex');
+        const ts = Date.now();
+        const aad = Buffer.from('mybmw-v1|' + this.auth.deviceId + '|' + ts + '|' + ivHex, 'utf8');
+        const cipher = crypto.createCipheriv('aes-256-gcm', keys.c2sKey, iv);
+        cipher.setAAD(aad);
+        const ctBuf = Buffer.concat([cipher.update(Buffer.from(bodyStr, 'utf8')), cipher.final()]);
+        const tagHex = cipher.getAuthTag().toString('hex');
+
+        const outerBody = JSON.stringify({
+            v: 1,
+            id: this.auth.deviceId,
+            ts: ts,
+            iv: ivHex,
+            ct: ctBuf.toString('base64'),
+            tag: tagHex,
+        });
+
+        // Zero Authorization header on port 80: deviceSecret never crosses plaintext HTTP
+        const res = await this._rawPost(http, {
+            hostname: targetHost,
+            port: targetPort,
+            path: this.endpoint.sealedPath || DEFAULT_ENDPOINT.sealedPath,
+            headers: {
+                'Host': this.endpoint.servername || this.endpoint.host,
+            },
+        }, outerBody);
+
+        if (!res) throw new Error('sealed_no_response');
+        if (res.status === 401 && res.data && typeof res.data === 'object') {
+            return { status: 401, data: res.data, text: res.text };
+        }
+        if (res.status !== 200 || !res.data || typeof res.data !== 'object') {
+            throw new Error('sealed_blocked_HTTP_' + res.status);
+        }
+        const env = res.data;
+        if (env.v !== 1 || !/^[a-f0-9]{24}$/.test(env.iv || '') || !/^[a-f0-9]{32}$/.test(env.tag || '') || typeof env.ct !== 'string') {
+            throw new Error('sealed_bad_envelope');
+        }
+        const respIv = Buffer.from(env.iv, 'hex');
+        const respTag = Buffer.from(env.tag, 'hex');
+        const respCt = Buffer.from(env.ct, 'base64');
+        const respAad = Buffer.from('mybmw-resp-v1|' + this.auth.deviceId + '|' + ivHex + '|' + env.iv, 'utf8');
+        const decipher = crypto.createDecipheriv('aes-256-gcm', keys.s2cKey, respIv);
+        decipher.setAAD(respAad);
+        decipher.setAuthTag(respTag);
+        let plainText;
+        try {
+            plainText = Buffer.concat([decipher.update(respCt), decipher.final()]).toString('utf8');
+        } catch (e) {
+            throw new Error('sealed_bad_tag');
+        }
+        let inner;
+        try {
+            inner = JSON.parse(plainText);
+        } catch (e) {
+            throw new Error('sealed_bad_json');
+        }
+        return { status: 200, data: inner, text: plainText };
+    }
+
+    _buildRoutes() {
+        const ep = this.endpoint;
+        const routes = [];
+        if (ep.proto === 'https') {
+            routes.push({ name: 'https-443', host: ep.host, port: ep.port, omitSni: false, kind: 'tls' });
+            if (ep.altPort !== false && ep.port === 443) {
+                routes.push({ name: 'https-8443', host: ep.host, port: ep.altPort || 8443, omitSni: false, kind: 'tls' });
+            }
+            if (ep.ip && ep.ip !== ep.host && ep.altPort !== false && ep.port === 443) {
+                routes.push({ name: 'https-ip-8443', host: ep.ip, port: ep.altPort || 8443, omitSni: true, kind: 'tls' });
+            }
+            if (ep.ip && ep.ip !== ep.host) {
+                routes.push({ name: 'https-ip-443', host: ep.ip, port: ep.port, omitSni: true, kind: 'tls' });
+            }
+            if (ep.sealedPort !== false) {
+                routes.push({ name: 'sealed-80', host: ep.ip || ep.host, port: ep.sealedPort || 80, kind: 'sealed' });
+            }
+        } else {
+            routes.push({ name: 'http', host: ep.host, port: ep.port, omitSni: false, kind: 'plain' });
+            if (ep.enableSealedFallback) {
+                routes.push({ name: 'sealed', host: ep.ip || ep.host, port: ep.sealedPort || ep.port, kind: 'sealed' });
+            }
+        }
+
+        // Sticky fast-route: reuse working fallback route for 10 min before re-probing primary
+        if (this.lastRoute && this.lastRoute !== routes[0].name && this.lastFallbackAt &&
+            (Date.now() - this.lastFallbackAt) < FALLBACK_STICKY_MS) {
+            const idx = routes.findIndex(function (r) { return r.name === this.lastRoute; }, this);
+            if (idx > 0) {
+                const preferred = routes.splice(idx, 1)[0];
+                routes.unshift(preferred);
+            }
+        }
+        return routes;
+    }
+
     async sync(payload) {
         if (this.busy) return { ok: false, skipped: true };
         this.busy = true;
@@ -279,21 +423,38 @@ class CloudClient {
             }, null);
             const bodyStr = JSON.stringify(cleanPayload);
 
+            const routes = this._buildRoutes();
             let res = null;
-            let route = 'domain';
-            try {
-                res = await this._postOnce(this.endpoint.host, false, bodyStr);
-            } catch (e) {
-                const code = e && e.code || '';
-                const msg = e && e.message || '';
-                const canFallback = this.endpoint.ip && this.endpoint.ip !== this.endpoint.host &&
-                    !isCertVerifyError(e) &&
-                    (FALLBACK_CODES[code] || /timeout|EPROTO|handshake failure|unknown protocol/i.test(msg));
-                if (!canFallback) throw e;
-                route = 'ip-fallback';
-                this.log.warn('my_bmw primary host failed (' + (code || msg) + '), trying IP fallback');
-                res = await this._postOnce(this.endpoint.ip, true, bodyStr);
+            let routeName = routes[0].name;
+            let lastErr = null;
+            const isPrimaryName = this.endpoint.proto === 'https' ? 'https-443' : 'http';
+
+            for (let i = 0; i < routes.length; i++) {
+                const rt = routes[i];
+                try {
+                    if (rt.kind === 'sealed') {
+                        res = await this._postSealedOnce(rt.host, rt.port, bodyStr);
+                    } else {
+                        res = await this._postOnce(rt.host, rt.omitSni, bodyStr, rt.port, rt.kind === 'tls');
+                    }
+                    routeName = rt.name;
+                    lastErr = null;
+                    break;
+                } catch (e) {
+                    lastErr = e;
+                    // Never fall back or downgrade on certificate verification errors
+                    if (isCertVerifyError(e)) throw e;
+                    const code = e && e.code || '';
+                    const msg = e && e.message || '';
+                    const canContinue = i < routes.length - 1 && (
+                        FALLBACK_CODES[code] ||
+                        /timeout|EPROTO|handshake failure|unknown protocol|sealed_/i.test(msg)
+                    );
+                    if (!canContinue) throw e;
+                    this.log.warn('my_bmw route ' + rt.name + ' failed (' + formatNetError(e) + '), trying next');
+                }
             }
+            if (!res && lastErr) throw lastErr;
 
             if (!res || !res.data || typeof res.data !== 'object') {
                 this.lastError = 'HTTP ' + (res ? res.status : 0);
@@ -309,16 +470,18 @@ class CloudClient {
             if (res.status === 202 && res.data.paired === false) {
                 this.paired = false;
                 this.lastSyncAt = Date.now();
-                this.lastRoute = route;
+                this.lastRoute = routeName;
+                this.lastFallbackAt = routeName !== isPrimaryName ? this.lastSyncAt : 0;
                 this.lastError = 'awaiting_pair';
                 this._saveState();
-                return { ok: true, paired: false, weather: this.weather, route: route };
+                return { ok: true, paired: false, weather: this.weather, route: routeName };
             }
 
             if (res.status >= 200 && res.status < 300 && res.data.ok) {
                 this.paired = true;
                 this.lastSyncAt = Date.now();
-                this.lastRoute = route;
+                this.lastRoute = routeName;
+                this.lastFallbackAt = routeName !== isPrimaryName ? this.lastSyncAt : 0;
                 this.lastError = '';
                 const acked = Array.isArray(res.data.ackedDrives) ? res.data.ackedDrives : [];
                 if (acked.length) {
@@ -328,14 +491,14 @@ class CloudClient {
                     this._saveQueue();
                 }
                 this._saveState();
-                return { ok: true, paired: true, weather: this.weather, acked: acked, route: route };
+                return { ok: true, paired: true, weather: this.weather, acked: acked, route: routeName };
             }
 
             this.lastError = 'HTTP ' + res.status;
             this._saveState();
             return { ok: false, error: this.lastError };
         } catch (e) {
-            this.lastError = (e && (e.code || e.message)) || 'network_error';
+            this.lastError = formatNetError(e);
             this._saveState();
             this.log.warn('my_bmw sync failed: ' + this.lastError);
             return { ok: false, error: this.lastError };
@@ -345,4 +508,4 @@ class CloudClient {
     }
 }
 
-module.exports = { CloudClient, DEFAULT_ENDPOINT, scrubVin, writeAtomic };
+module.exports = { CloudClient, DEFAULT_ENDPOINT, scrubVin, writeAtomic, formatNetError };

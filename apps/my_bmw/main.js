@@ -785,10 +785,16 @@ mgu.run({
             cv.roundRect(52, 128, 732, 310, 14, t.panelTop);
             cv.strokeRoundRect(52, 128, 732, 310, 14, 1, t.panelEdge);
             cv.text(S.scrTankTitle, 80, 166, 20, t.dim, { font: 'bold', literal: true });
-            const lvCol = !G.isNum(scr.levelPct) ? t.dim : (scr.levelPct < 15 ? t.crit : (scr.levelPct < 30 ? t.warn : CYAN));
-            const lw = cv.text(G.isNum(scr.levelPct) ? String(Math.round(scr.levelPct)) : '--', 80, 240, 68, lvCol, { font: 'num', literal: true });
-            cv.text('%', 90 + lw, 240, 28, t.dim, { font: 'bold', literal: true });
-            const lPct = G.isNum(scr.levelPct) ? G.clamp(scr.levelPct / 100, 0, 1) : 0;
+            const hasPct = G.isNum(scr.levelPct);
+            const hasVol = G.isNum(scr.volumeL);
+            const lvCol = hasPct
+                ? (scr.levelPct < 15 ? t.crit : (scr.levelPct < 30 ? t.warn : CYAN))
+                : (hasVol ? (scr.volumeL < 2.5 ? t.crit : (scr.volumeL < 5.0 ? t.warn : CYAN)) : t.dim);
+            const heroNum = hasPct ? String(Math.round(scr.levelPct)) : (hasVol ? scr.volumeL.toFixed(1) : '--');
+            const heroUnit = hasPct ? '%' : (hasVol ? S.l : '%');
+            const lw = cv.text(heroNum, 80, 240, 68, lvCol, { font: 'num', literal: true });
+            cv.text(heroUnit, 90 + lw, 240, 28, t.dim, { font: 'bold', literal: true });
+            const lPct = hasPct ? G.clamp(scr.levelPct / 100, 0, 1) : (hasVol ? G.clamp(scr.volumeL / 15, 0, 1) : 0);
             cv.roundRect(80, 258, 676, 14, 7, t.track);
             if (lPct > 0) cv.roundRect(80, 258, Math.max(12, Math.round(676 * lPct)), 14, 7, lvCol);
             drawKvRow(cv, t, 80, 312, 676, S.scrVol, G.isNum(scr.volumeL) ? scr.volumeL.toFixed(1) + ' ' + S.l : '--');
