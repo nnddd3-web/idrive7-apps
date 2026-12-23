@@ -63,7 +63,7 @@ aside and comes back when the route ends or the map goes off (issue #322).
 ### Indicators
 
 *Indicators* (HUD looks, Gauge, Show; off by default) puts a small strip under the tach: the turn signals as green
-arrows blinking in step with the cluster's (the car's own blink period is measured from its lamp coming on, or on a car that sends no lamp message from the direction it reports lit (CDS2) or from the turn signal it sends again at every flash, kept for the next drive and played from the last time the lamp came on; *blink earlier by* on the Indicators tab shifts it by eye, as the HUD shows a little after the cluster; both with the hazards; twice as fast when the car reports a failed bulb), and Auto Hold as an **A** in a ring, green while it holds the
+arrows blinking in step with the cluster's (the car's own blink period is measured from its lamp coming on, or on a car that sends no lamp message from the direction it reports lit (CDS2) or from the turn signal it sends again at every flash (those come late while the head unit is busy just after the car starts: a beat from them that differs from the one known is taken only when two whole signals in a row agree on it), kept for the next drive and played from the last time the lamp came on; *blink earlier by* on the Indicators tab shifts it by eye, as the HUD shows a little after the cluster; both with the hazards; twice as fast when the car reports a failed bulb), and Auto Hold as an **A** in a ring, green while it holds the
 car and grey while it is on. Nothing on, nothing shown. Where there is no room under the tach (moved down, or BMW's
 speed or the directions in the way) it goes over it or beside it. The *Indicators* tab on HUD looks sets what goes between the arrows (*Middle*: Auto Hold, the time
 in 24 or 12 h (Units), white, grey or in the arrows' colour, a snowflake at 3 °C or colder outside, or nothing; with the time or a snowflake the strip shows
@@ -197,7 +197,7 @@ missing falls back to Ubuntu.
     colour: the centre screen's too), which parts show (rev bar, gear, gear mode) and unlit
     segments (dim or hidden). Every part can be turned off, so the HUD can be, say, the lights alone.
   - **Readouts:** *Engine*: RPM, Boost, Torque, Power, G-force, Knock, Tyres. *Temps*: Oil, Coolant,
-    Gearbox, Outside, the cold-engine limit, and *Only when cold or hot*. Up to four show, in this
+    Gearbox, IAT, Outside, the cold-engine limit, and *Only when cold or hot*. Up to four show, in this
     order; when more are on, the last plain ones give way, so a cold or hot reading keeps its place.
     *Engine / Electric* switches to the electrical readouts: *12 V*: Charge, Voltage (every car);
     *Hybrid*: Charge, Power, Temp, Voltage (only on a plug-in hybrid: see
@@ -289,6 +289,7 @@ HUD looks opens on the setup of the mode the car is in; *Play on HUD* plays the 
   G21 it read 60-96 % at a light touch). It comes back once checked against the engine unit.
 - **G-force:** sideways and forward / braking together, from the car's acceleration sensor. Off
   by default.
+- **Intake air temperature (IAT):** from the engine unit. Off by default.
 - **Outside temperature:** blue at 3 °C and below, where ice is possible. Off by default.
 - **Boost:** in bar, from the iDrive sport display. It shows only once the car has sent a value
   that moves; some cars send a constant.
@@ -876,7 +877,7 @@ Useful lines:
 | File | What |
 |---|---|
 | `main.js` | The app: the screen pages, settings, scoring, and the wiring of everything below |
-| `iat.js` | The intake air temperature for the Tach page, from the engine unit while that page shows |
+| `iat.js` | The intake air temperature for the Tach page and the HUD's IAT readout, from the engine unit while either shows |
 | `hud.js` | The HUD layer: connect, pace, smooth the rpm, decide what to show (readouts, grade, peak), send; `shiftCue()` (shared with the screen); the test pattern |
 | `m-mode.js` | M5 M MODE display events and cluster slot recognition for HUD visibility |
 | `m-layout.js` | M Mode widget settings, placement and readouts |

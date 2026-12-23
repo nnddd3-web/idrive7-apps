@@ -34,6 +34,116 @@ const mode = (m) => subs['de.bmw.infotainment.drivingexcitement.FES'].statusFESV
 const tick = () => new Promise((res) => setImmediate(res));
 
 (async () => {
+    {
+        const events = {}, sent = [], gets = [], field = 'currentInteriorLightProfile';
+        let offer, late, allowed = true;
+        const proxy = { getValue: async name => {
+            gets.push(name);
+            if (name === field) return new Promise(resolve => { late = resolve; });
+            return name === 'ambientLightActive' ? true : 150;
+        } };
+        const native = new Ambient({ settings, log, allowed: () => allowed, signals: {
+            proxy: async (name, id) => {
+                ok(name === 'de.bmw.body.interiorillumination.AmbientLight' && id === '1', 'native instance');
+                return proxy;
+            },
+            onAvailable: async (p, fn) => { offer = fn; fn(true); },
+            on: async (p, name, fn) => { events[name] = fn; },
+            watch: async () => ({ proxy: {}, available: true }),
+            set: async (p, name, v) => sent.push([p === proxy, name, v.currentLightProfileId]),
+        } });
+        await native.start();
+        native.setSlot(3);
+        ok(!sent.length, 'no legacy setter on the strength of a proxy');
+        await tick();
+        ok(gets.length === 3 && native.active && native.brightness === 150, 'active and brightness from the initial offer');
+        events[field]({ currentLightProfileId: 'COLOUR4' });
+        events[field]({ currentLightProfileId: 'COLOUR13' });
+        events.brightnessAmbientLight(111);
+        late({ currentLightProfileId: 'COLOUR4' });
+        await tick();
+        native.colour({ statusMenuAmbientePanoramicRoofInteriorLighting: 3 });
+        native.drive({ actualValueModeDrivingExperience: 1 });
+        ok(native.slot() === 13 && native.brightness === 111 && !sent.length, 'notifications beat late getters, no saved legacy slot applied');
+        allowed = false;
+        native.setSlot(4);
+        allowed = true;
+        events.ambientLightActive(false);
+        native.setSlot(4);
+        ok(!sent.length && native.lightBlocked, 'away or BMW light off: no profile changes');
+        events.ambientLightActive(true);
+        native.setSlot(9);
+        native.setSlot(4);
+        await tick();
+        ok(sent.length === 1 && sent[0].join() === 'true,currentInteriorLightProfile,COLOUR4', 'explicit selection sets only the current profile');
+        events[field]({ currentLightProfileId: 4 });
+        ok(native.slot() === 4, 'whole-cabin profile 4 to 13 and back');
+        native.setSlot(13);
+        offer(false);
+        ok(!native.available && !native.lightBlocked && native.slot() === null, 'loss of service clears profile and permission, the app\'s own lights go on');
+        offer(true);
+        await tick();
+        const old = late;
+        offer(false);
+        offer(true);
+        await tick();
+        late({ currentLightProfileId: 13 });
+        old({ currentLightProfileId: 4 });
+        await tick();
+        ok(native.available && native.slot() === 13 && sent.length === 1, 'reconnect refreshes status and discards stale offers');
+        events[field]({ currentLightProfileId: 'MODE1' });
+        ok(native.slot() === null, 'a mode is not a colour slot');
+        native.stop();
+    }
+    // BMW's ambient light off from the start (the app's scenes used instead): nothing blocked; switched off while the
+    // app runs: the app's lights handed back until it is on again
+    {
+        const events = {};
+        const off = new Ambient({ settings, log, signals: {
+            proxy: async () => ({ getValue: async (name) => (name === 'ambientLightActive' ? false : 100) }),
+            onAvailable: async (p, fn) => { fn(true); },
+            on: async (p, name, fn) => { events[name] = fn; },
+            watch: async () => ({ proxy: {}, available: true }),
+            set: async () => {},
+        } });
+        await off.start();
+        await tick();
+        ok(off.active === false && !off.lightBlocked, 'BMW ambient off from the start: the app\'s own scenes not blocked');
+        events.ambientLightActive(true);
+        events.ambientLightActive(false);
+        ok(off.lightBlocked, 'switched off in BMW\'s menu while running: handed back');
+        events.ambientLightActive(true);
+        ok(!off.lightBlocked, 'on again: the app\'s lights again');
+        off.stop();
+    }
+    {
+        const sent = [];
+        const legacy = new Ambient({ settings, log, now: () => t, signals: {
+            proxy: async () => { throw Error('missing'); },
+            watch: async () => ({ proxy: {}, available: true }),
+            set: async (p, key, v) => sent.push(slotOf(v.controlMenuAmbientePanoramicRoofInteriorLighting)),
+        } });
+        legacy.inventory('finding');
+        await legacy.start();
+        legacy.drive({ actualValueModeDrivingExperience: 1 });
+        legacy.inventory('none');
+        ok(!sent.length, 'no setter before legacy colour status');
+        legacy.colour({ statusMenuAmbientePanoramicRoofInteriorLighting: 1 });
+        await tick();
+        ok(sent.join() === '3', 'the startup mode waits for a verified legacy slot');
+        t += 2000;
+        legacy.inventory('finding');
+        legacy.drive({ actualValueModeDrivingExperience: 7 });
+        ok(sent.join() === '3', 'no slot change during the search');
+        legacy.inventory('none');
+        await tick();
+        ok(sent.join() === '3,5', 'the mode selected during a retry takes effect');
+        legacy.inventory('finding');
+        legacy.inventory('none');
+        await tick();
+        ok(sent.length === 2, 'discovery on its own does not set a profile');
+        legacy.stop();
+    }
     await a.start();
     colour(8);
     ok(a.own() === 8, 'the colour at the start is the driver\'s own');
@@ -107,6 +217,12 @@ const tick = () => new Promise((res) => setImmediate(res));
         t2 += 5000; fes('COMFORT'); await tick();
         ok(b.mode() === 'comfort', 'and back');
         b.stop();
+        // every new M Drive value logged once, an unknown one too (#347: an XM's M1 / M2)
+        const said = [];
+        b.log = { info: (m) => said.push(m), warn() {}, error() {} };
+        ms('M1_ELEKTRISCH'); ms('M1_ELEKTRISCH'); await tick();
+        ok(!said.some((m) => /M Drive .*UNBEFUELLT/.test(m)), 'fields the car leaves unfilled are not in the M Drive line');
+        ok(said.filter((m) => /ambient: M Drive .*M1_ELEKTRISCH/.test(m)).length === 1 && b.mode() === 'comfort', 'an unknown M Drive value: logged once, the mode kept');
     }
     {
         // a car without MDrive: as before
@@ -136,6 +252,7 @@ const tick = () => new Promise((res) => setImmediate(res));
         let t4 = 0;
         const d = new Ambient({ settings: { get: (k) => v4[k], set: (k, v) => { v4[k] = v; } }, signals: s4, log, now: () => t4 });
         await d.start();
+        d.colour({ statusMenuAmbientePanoramicRoofInteriorLighting: 1 });
         const m4 = (x) => subs4['de.bmw.infotainment.drivingexcitement.FES'].statusFESVehicleDynamicSwitchHMI({ actualValueModeDrivingExperience: x });
         const sub = (x) => { const q = modeOf(x); return q && q.sub; };
         ok(sub('SPORT_EXPERT') === 'sportPlus' && sub(2) === 'sportPlus' && sub('PHEV_SPORT_PLUS') === 'sportPlus' && sub('BOOST') === 'sportPlus' && sub(28) === 'sportPlus',
@@ -159,6 +276,27 @@ const tick = () => new Promise((res) => setImmediate(res));
         subs5['de.bmw.infotainment.misc.MDrive'].controlDisplayMSystems({ controlDisplayEngineMode: 'SPORT_PLUS' }); await tick();
         ok(e.mode() === 'sport' && e.variant() === 'sportPlus' && e.modes().indexOf('sportPlus') === 1, 'M Setup Sport Plus: Sport Plus, its row');
         e.stop();
+        // M1 / M2 (#347, an XM: the driving mode stays Comfort)
+        const subs6 = {}, v6 = { carKind: 'hybrid', follow: true, on: true };
+        const set6 = { get: (k) => v6[k], set: (k, v) => { v6[k] = v; } };
+        const f = new Ambient({ settings: set6, signals: { watch: async (i, n, h) => { subs6[i] = h; return { proxy: {}, error: null }; }, set: async () => {} }, log, now: () => 1 });
+        await f.start();
+        const m6 = (d) => subs6['de.bmw.infotainment.misc.MDrive'].controlDisplayMSystemsMDrive({ controlDisplayMSystemsDisclaimerMDrive: d });
+        subs6['de.bmw.infotainment.drivingexcitement.FES'].statusFESVehicleDynamicSwitchHMI({ actualValueModeDrivingExperience: 'COMFORT' });
+        ok(f.mActive() === null && f.modes().indexOf('m1') < 0, 'M1 / M2: no rows until the car has said one is on');
+        const { Control } = require(path.join(__dirname, '..', '..', 'apps', 'ambient_config', 'control.js'));
+        const shown = [], c6 = new Control({ settings: set6, lights: { show: (l) => shown.push(l), on() {}, giveBack() {}, set() {} }, ambient: f, log });
+        const RED = { kind: 'solid', upper: { rgb: [255, 0, 0], bright: 50 }, lower: { rgb: [255, 0, 0], bright: 50 } };
+        c6.apply = () => {}; c6._show = () => {}; c6.start();
+        const why = () => { const t6 = c6.target(); return t6.why + ':' + (t6.look ? t6.look.upper.rgb.join() : '-'); }, base6 = why();
+        v6.mode_m2 = RED; m6('M1_AKTIV');
+        ok(f.mActive() === 'm1' && f.modes().slice(-1)[0] === 'm1' && why() === base6, 'M1 on with no look of its own: its row, the colour as it was');
+        m6('M2_AKTIV');
+        ok(f.modes().slice(-2).join() === 'm1,m2' && why() === 'mode:255,0,0' && c6.modeKey() === 'm2', 'M2 on: its look (' + why() + ')');
+        m6('SIGNAL_UNBEFUELLT'); ok(f.mActive() === 'm2', 'no value: as it was');
+        m6('KEINE_MKONFIGURATION_AKTIV'); ok(f.mActive() === null && why() === base6, 'back to Hybrid: the colour before');
+        m6(1); m6(0); ok(f.mActive() === null && f.modes().length === 6, 'by wire number too');
+        c6.stop(); f.stop();
     }
     a.stop();
     console.log('ambient config: ' + checks + ' checks, ' + fails + ' failed');
