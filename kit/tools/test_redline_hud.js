@@ -366,7 +366,7 @@ for (let t = 0; t < Hud.DEMO_MS * 3; t += 37) {
     let t = 1000;
     const lines = [], ind = HS.start({ log: { info: (l) => lines.push(l) }, now: () => t }), h = ind.handlers();
     ok(Object.keys(h).sort().join() === 'de.bmw.body.Light,de.bmw.chassis.VehicleStabilizationManagement,de.bmw.dass.driverassistanceapplications.LateralCollisionAvoidance,de.bmw.infotainment.vehicle.CDS2', 'its four interfaces, merged into the app\'s one watch each (main.js)');
-    Object.keys(h).forEach((i) => ok(spec.signals[i] && Object.keys(h[i]).every((f) => spec.signals[i][f]), i + ': in app.json'));
+    Object.keys(h).forEach((i) => ok(spec.signals[i] && Object.keys(h[i]).every((f) => spec.signals[i][f] || (spec.signals[i]._broadcasts || []).indexOf(f) >= 0), i + ': in app.json'));
     ok(HS.viewOf(ind.value(), t) === null, 'nothing on: nothing drawn');
     h['de.bmw.body.Light'].StatusFunctionsIndicators({ activeFunctionIndicateDirection: 'DAUERBLINKEN_LINKS' });
     let w = HS.viewOf(ind.value(), t);
@@ -432,6 +432,16 @@ for (let t = 0; t < Hud.DEMO_MS * 3; t += 37) {
         let gap = 0; for (let y = 0; y < HS.SH; y++) { const i = (y * st.w + st.w - 9) * 4; if (bc.d[i + 3]) gap++; }
         ok(red > 60 && gap === 0, 'the urgent warning red, clear of the arrow (' + red + ' px)');
         ok(HS.viewKey(bw) !== HS.viewKey(Object.assign({}, bw, { blindR: 'acute' })), 'a change of warning is sent');
+        // the mirror lamps' own request: a car that sends no status (#331, a G20 LCI)
+        const mv = {}, mi = HS.start({ log: { info: () => {} }, now: () => 1000, settings: { get: (k) => mv[k], set: (k, x) => { mv[k] = x; } } }), MB = mi.handlers()['de.bmw.dass.driverassistanceapplications.LateralCollisionAvoidance'];
+        const lamps = (l, r) => { MB.requestWarningSteeringWheelExteriorMirror({ requestExteriorMirrorDisplayWarningLeftHand: l, requestExteriorMirrorDisplayWarningRightHand: r }); const x = mi.value(); return [x.blindL, x.blindR].join(); };
+        ok(lamps(15, 15) === ',' && lamps(1, 1) === ',' && mv.hudBlindSeen === undefined, 'mirror lamps: no value, or never seen off: no bars');
+        ok(lamps(0, 0) === ',' && mv.hudBlindSeen === undefined && lamps(1, 0) === 'warn,' && mv.hudBlindSeen === true && lamps(0, 2) === ',acute' && lamps(0, 9) === ',' && lamps(15, 15) === ',', 'mirror lamps: each side by its number, an unknown one nothing');
+        lamps(1, 0); MB.lateralCollisionAvoidanceQualifiers({ qualifierLaneChangeWarning: 9, statusLaneChangeWarning: { statusLaneChangeWarningLeft: 2, statusLaneChangeWarningRight: 0 } });
+        ok(mi.value().blindL === 'acute' && lamps(0, 0) === 'acute,', 'both messages: the more urgent one, neither clears the other');
+        ok(mi.blindSent() === true, 'a car that sends it: not read from the body controller');
+        MB.requestWarningSteeringWheelExteriorMirror(null);
+        ok((() => { const e = spec.signals['de.bmw.dass.driverassistanceapplications.LateralCollisionAvoidance']; return e.lateralCollisionAvoidanceQualifiers === 's' && e._broadcasts.indexOf('requestWarningSteeringWheelExteriorMirror') >= 0; })(), 'the app asks for both: a field and an event');
         ok(spec.settings.some((x) => x.key === 'hudIndBlind' && x.default === true && x.when.hudBlindSeen) && spec.settings.some((x) => x.key === 'hudBlindSeen' && x.hidden), 'Settings: on by default, only on a car that has it');
     }
     // where: under the tach, clear of BMW's speed and the directions' corner, at the default place and moved
@@ -477,6 +487,17 @@ for (let t = 0; t < Hud.DEMO_MS * 3; t += 37) {
     ok(HS.viewOf(null, t1405, mid('clock', { hudClockUnit: '12' })).clock === '2:05' && HS.clockOf(new Date(2026, 0, 1, 0, 7).getTime(), true) === '12:07' && HS.clockOf(new Date(2026, 0, 1, 9, 30).getTime(), false) === '09:30', '12 h and 24 h');
     ok(HS.viewKey(HS.viewOf(null, t1405, mid('clock'))) !== HS.viewKey(HS.viewOf(null, t1405 + 60000, mid('clock'))), 'the next minute: drawn again');
     ok(mid('clock').w === HS.SW + HS.CLOCK_W && mid('clock', { hudIndGap: 'close' }).w === 100 + HS.CLOCK_W, 'Time: the strip wider by its room');
+    // the time and the outside temperature (#323, shakhid)
+    {
+        const ct = (o, out) => HS.viewOf(null, t1405, mid('clocktemp', o), { outside: out });
+        ok(ct({}, 7.5).clock === '14:05' && ct({}, 7.5).temp === '8\u00b0' && !ct({}, 7.5).cold && ct({}, -12).temp === '-12\u00b0' && ct({}, -12).cold && ct({ hudTempUnit: 'f' }, 10).temp === '50\u00b0' && ct({}, -0.3).temp === '0\u00b0', 'Time and temperature: rounded, in the unit set, cold marked');
+        ok(ct({}, null).temp === null && ct({}, null).clock === '14:05' && HS.viewKey(ct({}, 7)) !== HS.viewKey(ct({}, 8)), 'Time and temperature: not known, the time alone; a new one is drawn');
+        ['close', 'normal', 'wide'].forEach((gp) => {
+            const sx = mid('clocktemp', { hudIndGap: gp }), c = new Canvas(sx.w, HS.SH); HS.draw(c, HS.viewOf(null, t1405, sx, { outside: -12 }), sx);
+            let lo = sx.w, hi = 0; for (let y = 0; y < HS.SH; y++) for (let x = 0; x < sx.w; x++) if (c.d[(y * sx.w + x) * 4 + 3]) { lo = Math.min(lo, x); hi = Math.max(hi, x); }
+            ok(lo > 32 && hi < sx.w - 33 && Math.abs(lo + hi - sx.w) <= 4, 'Time and temperature, gap ' + gp + ': centred, clear of the arrows (' + lo + '..' + hi + ' of ' + sx.w + ')');
+        });
+    }
     ok(HS.viewOf(null, 0, mid('frost'), { outside: 3 }).frost === true && HS.viewOf(null, 0, mid('frost'), { outside: 3.5 }) === null
         && HS.viewOf(null, 0, mid('frost'), { outside: null }) === null, 'Snowflake: at ' + HS.FROST_C + ' \u00b0C and colder, nothing warmer or unknown');
     [['clock', null, { hudIndMiddle: 'clock' }], ['frost', { outside: -1 }, { hudIndMiddle: 'frost' }]].forEach(([m, env, o]) => {
@@ -651,7 +672,7 @@ for (let t = 0; t < Hud.DEMO_MS * 3; t += 37) {
             h7.StatusFunctionsIndicators({ activeFunctionIndicateDirection: 'DAUERBLINKEN_RECHTS' }); s7();
             [560, 562].forEach((d) => { t7 += d; s7(); });
             ok(b7.value().edges === 3 && Math.abs((b7.value().beatMs || 0) - 650) < 1, 'rough repeats: 3 bunched flashes keep the period known (' + Math.round(b7.value().beatMs) + ' ms)');
-            ok(b7.value().turnAt === t7, 'and the blink from the last one');
+            ok(Math.abs(b7.value().turnAt - 51300) <= 1 || Math.abs(b7.value().turnAt - 50650) <= 1, 'and its phase: no single message moves it (' + (b7.value().turnAt - 50000) + ' ms)');
             ok(JSON.parse(fs.readFileSync(path.join(dir, 'blink.json'), 'utf8')).ms === 650, 'nothing saved from them');
             // 2.2.1's log (#323): six flashes that agree on 560 in one busy start are still not the car's: nothing taken
             [560, 560, 560].forEach((d) => { t7 += d; s7(); });
@@ -676,6 +697,28 @@ for (let t = 0; t < Hud.DEMO_MS * 3; t += 37) {
                 late.forEach((d, i) => { tl = t0 + i * 650 + d; sl(); });
                 const ph = (bl.value().turnAt - t0) % 650;
                 ok(Math.min(ph, 650 - ph) <= 5, 'late repeats: the blink from the least late (' + Math.round(ph) + ' ms off the car\'s)');
+            }
+            // 2.2.6's log and video (#323): 16 s of a busy start, near half the messages 150 to 460 ms late and some lost, on
+            // a car that blinks every 640 ms: the arrow in step for most of it, the period kept (2.2.6: 38 % wrong, down to 520)
+            {
+                let bad = 0, n = 0, badCalm = 0, nCalm = 0, lo = 9999, hi = 0;
+                for (let seed = 1; seed <= 40; seed++) {
+                    let q = seed * 7919, tb = 0, prev = 0, e = 0; const r = () => (q = (q * 16807) % 2147483647) / 2147483647;
+                    fs.writeFileSync(path.join(dir, 'blink.json'), JSON.stringify({ ms: 640 }));
+                    const bb = HS.start({ dataDir: dir, now: () => tb }), hb = bb.handlers()['de.bmw.body.Light'], ev = [];
+                    for (let i = 0; i < 50; i++) {
+                        const busy = i < 25; if (busy && i && r() < 0.06) continue;
+                        const a = Math.max(prev + 1, 1000 + i * 640 + (busy && r() < 0.5 ? 150 + r() * 310 : r() * 25)); prev = a + 80 + r() * (busy ? 60 : 10); ev.push(a, prev);
+                    }
+                    for (tb = 1000; tb < 33000; tb += 10) {
+                        while (e < ev.length && ev[e] <= tb) { hb.StatusFunctionsIndicators2({ controlIndicateDirection: 'DAUER_BLINKEN_LINKS_EIN', activeFunctionIndicateDirection: 'DAUERBLINKEN_LINKS' }); e++; }
+                        const w = HS.viewOf(bb.value(), tb, HS.styleOf(settingsOf())), wrong = !!(w && w.left) !== (Math.floor((tb - 1000) / 320) % 2 === 0);
+                        if (tb > 17000) { nCalm++; if (wrong) badCalm++; } else if (tb > 2300) { n++; if (wrong) bad++; }
+                    }
+                    lo = Math.min(lo, bb.value().periodMs); hi = Math.max(hi, bb.value().periodMs);
+                }
+                ok(bad / n < 0.25 && badCalm / nCalm < 0.06, 'a busy start: the arrow in step (' + Math.round(100 * bad / n) + ' % off while busy, ' + Math.round(100 * badCalm / nCalm) + ' % after)');
+                ok(lo >= 632 && hi <= 648, 'a busy start: the car\'s period kept (' + lo + ' .. ' + hi + ' ms)');
             }
             // a lamp message (exact): taken at once, as before
             let t8 = 90000;
