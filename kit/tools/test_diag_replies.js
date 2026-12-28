@@ -134,7 +134,9 @@ const echo = (sid, data) => [sid + 0x40].concat(data);
 
     // 3. MHD map / Max Cooling: a foreign 7F 22 31 is not the DME refusing; its 6F echo counts.
     const ctx = { log, settings: { get: (k) => (k === 'tuner' ? 'mhd' : undefined) }, spec: { config: {} } };
-    b = bus((sid, data) => (sid === 0x2F ? [[0x7F, 0x22, 0x31], FOREIGN, echo(sid, data)] : null));
+    // (its index: a map goes out only on an engine with one engine unit, one_unit.js; 0x13 stays silent here)
+    const index = (sid, data, unit) => (unit === 0x12 && sid === 0x22 && data[0] === 0xF1 && data[1] === 0x50 ? [[0x62, 0xF1, 0x50, 0x0F, 0x26, 0xE8]] : null);
+    b = bus((sid, data, unit) => (sid === 0x2F ? [[0x7F, 0x22, 0x31], FOREIGN, echo(sid, data)] : index(sid, data, unit)));
     const tune = new TuneControl(ctx, { rpm: () => 800 });
     await tune.start(b.link);
     await tune.setMap(3);
@@ -142,7 +144,7 @@ const echo = (sid, data) => [sid + 0x40].concat(data);
     assert.strictEqual(tune.map, 3);
     await tune.setCooling(true);
     assert.strictEqual(tune.cooling, 'ON');
-    b = bus((sid, data) => (sid === 0x2F ? [FOREIGN, [0x7F, 0x2F, 0x31]] : null));   // an untuned DME still refuses
+    b = bus((sid, data, unit) => (sid === 0x2F ? [FOREIGN, [0x7F, 0x2F, 0x31]] : index(sid, data, unit)));   // an untuned DME still refuses
     await tune.start(b.link);
     await tune.setMap(2);
     assert.strictEqual(tune.note, 'Not available on this car');
@@ -230,7 +232,7 @@ const echo = (sid, data) => [sid + 0x40].concat(data);
     b.sent.length = 0;
     await Mg1ElAgk.oem(b.link);
     assert.deepStrictEqual(b.sent, [[0x2F, 0x60, 0xFD, 0x00], [0x2F, 0x60, 0xFD, 0x00]], 'then only 60FD');
-    // #170 (G82 S58, one unit with the controlled flap): 60FD and 611E both refused, the message names both answers
+    // #170 (G82 S58, one unit with the controlled flap): 60FD and 611E both refused, 611E not known to it: the message is 60FD's answer
     b = bus((sid, data, to) => (to === 0x13 ? assert.fail('0x13 asked on a six') : sid === 0x22
         ? (data[0] === 0xF1 && data[1] === 0x50 ? [[0x62, 0xF1, 0x50, 0x0F, 0x26, 0xE8]] : (data[0] === 0x62 || data[0] === 0x64 || data[0] === 0x63) ? [[0x62, data[0], data[1], 0, 0]] : [[0x7F, 0x22, 0x31]])
         : sid === 0x2F && data[2] === 0x03 ? [[0x7F, 0x2F, data[0] === 0x60 ? 0x22 : 0x31]] : [echo(sid, data)]));
@@ -238,7 +240,7 @@ const echo = (sid, data) => [sid + 0x40].concat(data);
     assert.deepStrictEqual(idS58.elAgk.units, ['12 el ger']);
     r = await Mg1ElAgk.closed(b.link);
     assert.strictEqual(r.accepted, false);
-    assert.strictEqual(r.detail, '60FD conditions not correct, 611E out of range');
+    assert.strictEqual(r.detail, 'the engine refuses it right now (conditions not correct)');
     // a six-cylinder (one unit): 0x13 is never asked, the command goes to 0x12 only as before
     b = bus((sid, data, to) => (to === 0x13 ? assert.fail('0x13 asked on a six') : sid === 0x22
         ? (data[0] === 0xF1 && data[1] === 0x50 ? [[0x62, 0xF1, 0x50, 0x0F, 0x23, 0x00]] : data[0] === 0x62 || data[0] === 0x64 ? [[0x62, data[0], data[1], 0, 0]] : [[0x7F, 0x22, 0x31]])

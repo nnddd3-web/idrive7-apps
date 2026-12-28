@@ -81,6 +81,29 @@ async function autoTests() {
         const n = new AutoFlap({ controller: { armedSetting: true, async setMode() { return {}; } }, get: (k) => ({ hold: 'on' })[k], log: quiet });
         assert.strictEqual(n.holdMs, 15000);
     });
+    await t('Open after every start (#364): once per start, ignition on, the engine unit found', async () => {
+        const mk = (set, armed) => { const x = auto(Object.assign({ driveLink: 'off', openAtStart: 'on' }, set), armed); x.eng.rpm = null; x.ctl = x.a.c; x.ctl.real = false; x.eng.off = true;
+            x.a.ignitionOff = () => x.eng.off; x.on = () => { x.eng.off = false; x.eng.ign = true; }; x.stop = () => { x.eng.off = true; x.eng.ign = false; }; return x; };
+        const x = mk();
+        await x.a.tick(); x.eng.off = false; await x.a.tick();
+        assert.deepStrictEqual(x.sent, [], 'ignition off or not known: nothing');
+        x.on(); await x.a.tick(); assert.deepStrictEqual(x.sent, [], 'the engine unit not found yet: nothing');
+        x.ctl.real = true; await x.a.tick(); await x.a.tick();
+        assert.deepStrictEqual(x.sent, ['OPEN'], 'once');
+        await sleep(90); assert.ok(x.sent.length >= 2 && x.sent.every((m) => m === 'OPEN'), 'held');
+        await x.a.press('OEM'); await x.a.tick(); const n = x.sent.length;
+        x.eng.ign = false; await x.a.tick(); x.eng.ign = true; await x.a.tick();
+        assert.ok(x.sent.length === n && x.sent[n - 1] === 'OEM', 'OEM pressed: stays, also when the state is unknown for a moment');
+        x.stop(); await x.a.tick(); x.on(); await x.a.tick();
+        assert.strictEqual(x.sent[x.sent.length - 1], 'OPEN', 'the next start: open again');
+        x.a._stop();
+        for (const [set, armed, why] of [[{ openAtStart: 'off' }, true, 'off'], [{}, false, 'disarmed'], [{ hold: 'off' }, true, 'hold off'], [{ driveLink: 'on' }, true, 'Drive mode']]) {
+            const y = mk(set, armed); y.ctl.real = true; y.on(); await y.a.tick(); assert.deepStrictEqual(y.sent, [], why);
+        }
+        const m = mk(); m.ctl.real = true; m.ctl.mhdFlap = true; m.on(); await m.a.tick(); assert.deepStrictEqual(m.sent, [], 'MHD keeps its own');
+        const p = mk(); p.ctl.real = true; p.a.ready = () => false; p.on(); await p.a.tick(); assert.deepStrictEqual(p.sent, [], 'Stop all');
+        p.a.ready = () => true; await p.a.tick(); assert.deepStrictEqual(p.sent, ['OPEN'], 'after it'); p.a._stop();
+    });
     await t('the steering wheel shortcut (#342): Open, then back to what was chosen', async () => {
         const x = auto({ hold: 'off', driveLink: 'off' });
         await x.a.press('CLOSED'); await x.a.toggle();
@@ -304,6 +327,20 @@ async function controllerTests() {
     await t('controller, another app on the link + the DME takes Open: accepted, shown OPEN', async () => {
         const o = { vitals: true, vitalsOnlyAfterStart: true }; const x = await controller(o); o.started = true;
         await x.ctl.setMode('OPEN'); const v = x.ctl.view(); assert.strictEqual(v.accepted, true); assert.strictEqual(shown(v), 'OPEN');
+    });
+    await t('flap refused: "not now" said as such, 611E named only by a DME that has it', async () => {
+        const { Mg1ElAgk } = require(path.join(APP, 'real_adapters.js'));
+        const no = (nrc, reason) => ({ ok: false, nrc: nrc, reason: reason });
+        const say = async (el, ger) => {
+            const a = Object.assign(Object.create(Mg1ElAgk), { armed: true });
+            const r = await a.closed({ dme: 0x12, flapUnits: [{ addr: 0x12, el: true, ger: true }], sendToDme: async (sid, d) => (d[0] === 0x60 ? el : ger) });
+            assert.strictEqual(r.accepted, false); return r.detail;
+        };
+        const now = no(0x22, 'conditions not correct'), range = no(0x31, 'out of range');
+        assert.strictEqual(await say(now, range), 'the engine refuses it right now (conditions not correct)');
+        assert.strictEqual(await say(range, range), 'out of range');
+        assert.strictEqual(await say(range, now), '60FD out of range, 611E conditions not correct');
+        assert.strictEqual(await say(now, no(0x33, 'locked')), '60FD conditions not correct, 611E locked');
     });
     await t('controller: OEM pressed during an Open in flight is queued and sent after', async () => {
         const x = await controller({ slow: 150 }); const p = x.ctl.setMode('OPEN'); await sleep(20); await x.ctl.setMode('OEM'); await p; await sleep(400);
@@ -541,9 +578,10 @@ async function specTests() {
     const S = {};
     spec.settings.forEach((s) => { S[s.key] = s; });
     await t('app.json: Engine Config\'s settings kept (names, defaults, Disarmed), Hold and the Close limit after the arm switch', async () => {
-        assert.deepStrictEqual(spec.settings.map((s) => s.key), ['arm', 'hold', 'closeLimit', 'tuner', 'mapPin', 'mapPinCode', 'xdrive', 'xdriveWheel', 'xdriveWheelHold', 'theme', 'layout', 'renderer', 'demo']);
+        assert.deepStrictEqual(spec.settings.map((s) => s.key), ['arm', 'hold', 'openAtStart', 'closeLimit', 'tuner', 'mapPin', 'mapPinCode', 'xdrive', 'xdriveWheel', 'xdriveWheelHold', 'theme', 'layout', 'renderer', 'demo']);
         assert.deepStrictEqual([S.arm.label, S.arm.default, S.tuner.default, S.xdrive.default, S.xdriveWheel.default], ['Exhaust Flap', 'off', 'off', 'off', 'off']);
         assert.deepStrictEqual([S.hold.default, S.closeLimit.default], ['on', '4000']);
+        assert.ok(spec.autostart === true && S.openAtStart.default === 'off', 'started with the car, Open after every start off');
         assert.ok(!S.driveLink, 'Drive mode is saved with the settings but not shown in the menu');
     });
     await t('app.json: the driving mode signal and the Drive mode button', async () => {

@@ -56,6 +56,7 @@ const GO = '#2fd27a';
 // diagnostic addresses -> control unit (unknown ones show as "ECU 0x..")
 const { ECU } = require('./kit/ecus');
 const { qrLogSheet } = require('./kit/qrlog');
+const isIgnored = require('./ignored');      // faults BMW says to ignore (#362): marked, not hidden
 // Fault texts, first match wins:
 //  1. dtc_texts.js   this car's own coding tool export (kit/tools/dtc_texts.py; not in git)
 //  2. known_texts.js a few hand-written ones (in git)
@@ -385,6 +386,7 @@ mgu.run({
          * 7E, 7F, 31, 33): asked again in the extended session (10 03), then back to the default one (10 01).
          * Resolves with { ok, why } (why: the refusal, for the page and the log).
          */
+        const DRIVING = 'stop the car first'; // 7F 14 88: the unit clears nothing at this speed
         const RETRY_NRC = [0x22, 0x31, 0x33, 0x7E, 0x7F];
         async function clearUnit(addr) {
             const ask = () => diag.physical(addr, 0x14, [0xFF, 0xFF, 0xFF], 8000, (u) => u[0] === 0x54 || (u[0] === 0x7F && u[1] === 0x14));
@@ -401,7 +403,7 @@ mgu.run({
                 log.info('clear ' + hex(addr) + ': refused (' + (NRC[first[2]] || hex(first[2])) + ') - extended session: ' + (ext ? (ext[0] === 0x50 ? 'yes' : 'refused') : 'no answer') + ', then ' + (r[0] === 0x54 ? 'cleared' : 'still refused'));
             }
             if (r && r[0] === 0x54) return { ok: true };
-            const why = !r ? 'no answer' : r[0] === 0x7F ? (r[2] === 0x22 ? 'refused now (engine on? ignition only)' : NRC[r[2]] || 'NRC ' + hex(r[2])) : 'reply ' + r.map((x) => hex(x)).join('');
+            const why = !r ? 'no answer' : r[0] === 0x7F ? (r[2] === 0x22 ? 'refused now (engine on? ignition only)' : r[2] === 0x88 ? DRIVING : NRC[r[2]] || 'NRC ' + hex(r[2])) : 'reply ' + r.map((x) => hex(x)).join('');
             log.warn('clear ' + hex(addr) + ': ' + why);
             return { ok: false, why };
         }
@@ -421,7 +423,7 @@ mgu.run({
             busy = true; phase = 'clearing'; changed();
             await getDiag();
             let ok = 0;
-            const failed = [], cleared = [];
+            const failed = [], cleared = [], driving = [];
             // first to every unit at once (functional, as the workshop tester clears): the engine, e-motor and brake
             // units refuse the physical request (7F 14 22) with the engine off but take this one
             let all = new Map();
@@ -437,9 +439,10 @@ mgu.run({
                 if (scan.demo) { await new Promise((r) => setTimeout(r, 400)); ok++; cleared.push(e.addr); continue; }
                 try {
                     const res = await clearUnit(e.addr);
-                    if (res.ok) { ok++; cleared.push(e.addr); } else failed.push(ecuName(e.addr) + ': ' + res.why);
+                    if (res.ok) { ok++; cleared.push(e.addr); } else if (res.why === DRIVING) driving.push(ecuName(e.addr)); else failed.push(ecuName(e.addr) + ': ' + res.why);
                 } catch (err) { log.warn('clear ' + hex(e.addr) + ': ' + err); failed.push(ecuName(e.addr) + ': ' + (err.message || err)); }
             }
+            if (driving.length) failed.unshift(DRIVING + ': ' + driving.join(', '));
             log.info('cleared ' + ok + '/' + targets.length + (failed.length ? ' - not: ' + failed.join('; ') : ''));
             if (scan.demo) DEMO.ecus.forEach((e) => { e.dtcs = e.dtcs.filter((d) => d.mem !== 'fault' || (d.status & 1)); });
             busy = false;
@@ -484,7 +487,7 @@ mgu.run({
                 out.push('', ecuName(e.addr) + ' (0x' + hex(e.addr) + ')');
                 e.dtcs.forEach((f) => {
                     const desc = describe(e.addr, f.code);
-                    out.push(f.code + ' ' + statusInfo(f.status).label + (f.mem === 'info' ? ' INFO' : '') + (isNew(Object.assign({ addr: e.addr }, f)) ? ' NEW' : '') + (desc ? ' ' + desc : ''));
+                    out.push(f.code + ' ' + statusInfo(f.status).label + (f.mem === 'info' ? ' INFO' : '') + (isNew(Object.assign({ addr: e.addr }, f)) ? ' NEW' : '') + (isIgnored(f.code) ? ' (BMW: can be ignored)' : '') + (desc ? ' ' + desc : ''));
                 });
             });
             const c = diff();
@@ -684,8 +687,8 @@ mgu.run({
                 // the fault's text when known (cut to fit)
                 const desc = describe(d.addr, d.code);
                 const other = desc && desc.startsWith(OTHER);   // the marker is UI text, the rest is the fault's
-                const txt = desc ? (d.mem === 'info' ? translateUI('Info: ') : '') + (other ? translateUI(OTHER) : '')
-                    + diagnosticText(other ? desc.slice(OTHER.length) : desc) : d.mem === 'info' ? translateUI('Info memory') : '';
+                const txt = (isIgnored(d.code) ? translateUI('BMW: can be ignored. ') : '') + (desc ? (d.mem === 'info' ? translateUI('Info: ') : '') + (other ? translateUI(OTHER) : '')
+                    + diagnosticText(other ? desc.slice(OTHER.length) : desc) : d.mem === 'info' ? translateUI('Info memory') : '');
                 // Resolve diagnosis before layout; never reapply UI word substitution.
                 const diagnosticOptions = { literal: true };
                 if (txt) cv.text(fit(cv, txt, 22, 1552 - 680, diagnosticOptions), 680, y + 27, 22, t.dim, diagnosticOptions);
@@ -779,7 +782,8 @@ mgu.run({
             cv.text(d.code, 240, 92, 38, t.text, { font: 'bold', spacing: 0.3 });
             cv.text(fit(cv, ecuName(d.addr) + '  (0x' + hex(d.addr) + ')', 24, 560), 420, 90, 24, t.text);
             const desc = describe(d.addr, d.code);
-            const txt = desc ? (desc.startsWith(OTHER) ? translateUI(OTHER) + diagnosticText(desc.slice(OTHER.length)) : diagnosticText(desc)) : 'No text for this code in the database';
+            const txt = (isIgnored(d.code) ? translateUI('BMW: can be ignored. ') : '')
+                + (desc ? (desc.startsWith(OTHER) ? translateUI(OTHER) + diagnosticText(desc.slice(OTHER.length)) : diagnosticText(desc)) : 'No text for this code in the database');
             cv.text(fit(cv, txt, 21, 1000, { literal: true }), 48, 140, 21, t.dim, { literal: true });
             let bx = 1552;
             [{ label: 'Back', run: () => { detail = null; changed(); }, key: 'dback' },

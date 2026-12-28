@@ -243,8 +243,12 @@ const overlapOf = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.ma
  */
 function signalsPlaceOf(settings, look) {
     // its look (HudSignals.styleOf: the settings by default): its width (the arrows' gap) and size, and a move
-    const st = look || HudSignals.styleOf(settings), k = st.size / 100;
-    const t = placeOf(settings), w = Math.round(st.w * k), h = Math.round(HudSignals.SH * k), G = 2;
+    const st = look || HudSignals.styleOf(settings), k = Math.min(st.size / 100, SCENE.w / st.w, SCENE.h / st.h);     // (no bigger than the HUD)
+    const t = placeOf(settings), G = 2;
+    // the strip as it is with the blind spot marks at their own place; the room they need elsewhere is added after, so
+    // moving them leaves the arrows where they are
+    const m = st.mark, side = m ? m.pad - m.w - HudSignals.BLIND_PAD + 6 : 0, wide = m ? m.w - 6 : 0;
+    const w = Math.round((st.w - 2 * (side + wide)) * k), h = Math.round((st.coreH || st.h) * k), W = Math.round(st.w * k), H = Math.round(st.h * k);
     const cx = Math.round(t.x + t.w / 2 - w / 2), cy = Math.round(t.y + t.h / 2 - h / 2);
     const win = SCENE.window, nav = navPlaceOf(settings), sp = SCENE.speed;
     const over = (a, b) => b && b.w && a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
@@ -253,7 +257,8 @@ function signalsPlaceOf(settings, look) {
     const spots = [[cx, t.y + t.h + G], [cx, t.y - h - G], [t.x - w - G, cy], [t.x + t.w + G, cy]].map((p) => ({ x: p[0], y: p[1], w: w, h: h }));
     // moved by hand (HUD looks > Indicators): from under the tach, wherever that puts it on the scene
     const r = st.x || st.y ? { x: spots[0].x + st.x, y: spots[0].y + st.y } : spots.find(fits) || spots[0];
-    return { x: clamp(r.x, 0, SCENE.w - w), y: clamp(r.y, 0, SCENE.h - h), w: w, h: h };
+    const x = clamp(r.x, 0, SCENE.w - w) - Math.round((W - w) / 2), y = clamp(r.y, 0, SCENE.h - h) - Math.round((m ? m.top : 0) * k);
+    return { x: Math.max(0, Math.min(x, SCENE.w - W)), y: Math.max(0, Math.min(y, SCENE.h - H)), w: W, h: H };
 }
 function navPlaceOf(settings) {
     // its size ("hudNavSize", each setup's own, #345: the street names bigger to read): the picture drawn as it is, scaled
@@ -322,7 +327,7 @@ const PROFILE_KEYS = ['hudStyle', 'hudPalette', 'hudGearFont', 'hudLabels', 'hud
     // the readouts in a place of their own (#325, 2026-12-18): on or not, their size and place
     'hudRoApart', 'hudRoSize', 'hudRoX', 'hudRoY',
     // the indicators strip, shown or not and its look (#323, 2026-12-16: Comfort's own, as the rest of a setup)
-    'hudIndicators', 'hudIndMiddle', 'hudIndColour', 'hudIndClockColour', 'hudIndIdle', 'hudIndGap', 'hudIndBlind', 'hudIndSize', 'hudIndX', 'hudIndY',
+    'hudIndicators', 'hudIndMiddle', 'hudIndColour', 'hudIndClockColour', 'hudIndClockSize', 'hudIndIdle', 'hudIndGap', 'hudIndBlind', 'hudIndBlindLook', 'hudIndBlindSize', 'hudIndBlindGap', 'hudIndBlindY', 'hudIndSize', 'hudIndX', 'hudIndY',
     // the directions' corner (and the tyre widget there), each setup's own (#325, 2026-12-19)
     'hudNavX', 'hudNavY', 'hudNavSize'];
 /*
@@ -985,7 +990,7 @@ function start(ctx, src) {
         if (!playing && src.mirrorLamps && pv.get('hudIndBlind') !== false) src.mirrorLamps.want();
         const want = HudSignals.styleOf(pv);
         if (mItems && ((mItems.signals.inherited && mItems.signals.size !== want.size) ||
-            mItems.signals.w !== Math.round(want.w * mItems.signals.size / 100))) {
+            mItems.signals.w !== Math.round(want.w * mItems.signals.size / 100) || mItems.signals.h !== Math.round(want.h * mItems.signals.size / 100))) {
             mItems = MLayout.layout(pv);
         }
         if (sigLayer && sigLook && JSON.stringify(want) !== JSON.stringify(sigLook)) dropSignals();
@@ -994,16 +999,16 @@ function start(ctx, src) {
         const ex = HudSignals.needsOutside(st.middle) && !playing && src.extras ? src.extras() : null;
         // (the blink on its own steady clock, HudSignals.mono; the time shown from the wall's)
         const env = { outside: playing ? -2 : ex && ex.outside, wall: Date.now() };
-        const w = HudSignals.viewOf(playing ? { turn: 'left', hold: 'holding', turnAt: 0, blindR: 'warn' } : src.indicators(), playing ? Date.now() : HudSignals.mono(), st, env);
+        const w = HudSignals.viewOf(playing ? { turn: 'left', hold: 'holding', turnAt: 0, blindR: 'warn', range: 420 } : src.indicators(), playing ? Date.now() : HudSignals.mono(), st, env);
         if (!w) { if (sigLayer) dropSignals(); return; }
         if (!sigLayer) {
             if (monoMs() - sigFailedAt < NAV_RETRY_MS) return;
             sigLook = want;
             const r = signalRect(pv, sigLook);
-            sigLayer = cr.image({ target: 'hud', klass: 'overlay', z: 0, x: r.x, y: r.y, w: r.w, h: r.h, iw: sigLook.w, ih: HudSignals.SH, fps: SIG_FPS, sampling: 'bilinear' });
+            sigLayer = cr.image({ target: 'hud', klass: 'overlay', z: 0, x: r.x, y: r.y, w: r.w, h: r.h, iw: sigLook.w, ih: sigLook.h, fps: SIG_FPS, sampling: 'bilinear' });
             sigPlacedKey = rectKey(r);
             if (!sigLayer) { sigFailedAt = monoMs(); return; }
-            sigCv = new Canvas(sigLook.w, HudSignals.SH); sigLast = '';
+            sigCv = new Canvas(sigLook.w, sigLook.h); sigLast = '';
         }
         // the blink's next on / off redrawn on time, not at the next frame (#323: the measured blink played)
         const ind = playing ? null : src.indicators(), soon = HudSignals.untilChange(ind, HudSignals.mono(), st);
