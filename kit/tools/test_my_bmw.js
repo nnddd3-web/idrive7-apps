@@ -171,11 +171,25 @@ function checkDieselDecoders() {
     distBuf.writeUInt32BE(310000, 3);
     assert.strictEqual(D.decodeDpfDid(0x44BF, distBuf).sinceKm, 310);
 
-    // Active regen classification
+    // Active regen classification (B47 scale: 30 g soon / 38 g max)
+    assert.strictEqual(D.DPF_SOOT_MAX_G, 38);
+    assert.strictEqual(D.DPF_SOOT_SOON_G, 30);
     assert.strictEqual(D.deriveRegenState({ pid8b: 0, egtDpfC: 295, egtCatC: 310, regenReq: 0, regenLock: 0, sootG: 14.6 }).regenState, 'idle');
-    assert.strictEqual(D.deriveRegenState({ pid8b: 1, egtDpfC: 615, egtCatC: 600, regenReq: 1, regenLock: 0, sootG: 25.0 }).regenActive, true);
-    assert.strictEqual(D.deriveRegenState({ pid8b: 0, egtDpfC: 300, egtCatC: 310, regenReq: 0, regenLock: 1, sootG: 25.0 }).regenState, 'blocked');
-    assert.strictEqual(D.deriveRegenState({ pid8b: 0, egtDpfC: 300, egtCatC: 310, regenReq: 0, regenLock: 0, sootG: 24.5 }).regenState, 'requested');
+    assert.strictEqual(D.deriveRegenState({ pid8b: 0, egtDpfC: 295, egtCatC: 310, regenReq: 0, regenLock: 0, sootG: 24.5 }).regenState, 'idle');
+    assert.strictEqual(D.deriveRegenState({ pid8b: 1, egtDpfC: 615, egtCatC: 600, regenReq: 1, regenLock: 0, sootG: 35.0 }).regenActive, true);
+    assert.strictEqual(D.deriveRegenState({ pid8b: 0, egtDpfC: 300, egtCatC: 310, regenReq: 0, regenLock: 1, sootG: 35.0 }).regenState, 'blocked');
+    assert.strictEqual(D.deriveRegenState({ pid8b: 0, egtDpfC: 300, egtCatC: 310, regenReq: 0, regenLock: 0, sootG: 32.0 }).regenState, 'requested');
+    assert.strictEqual(D.deriveRegenState({ pid8b: 0, egtDpfC: 300, egtCatC: 310, regenReq: 0, regenLock: 0, sootG: 15.0, regenTriggerPct: 85 }).regenState, 'requested');
+
+    // DPF 0x5371 standardized regen trigger & 0x44C4 absolute -> gauge subtraction
+    const trigBuf = Buffer.alloc(5);
+    trigBuf[0] = 0x62; trigBuf[1] = 0x53; trigBuf[2] = 0x71;
+    trigBuf.writeUInt16BE(32767 + 204, 3); // ~80%
+    assert.strictEqual(D.decodeDpfDid(0x5371, trigBuf).regenTriggerPct, 80);
+    const backBuf = Buffer.alloc(5);
+    backBuf[0] = 0x62; backBuf[1] = 0x44; backBuf[2] = 0xC4;
+    backBuf.writeUInt16BE(1156, 3);
+    assert.strictEqual(D.decodeDpfDid(0x44C4, backBuf, 1023).backHpa, 133);
 
     // B47 offset-binary injectors (0x5591: 0x7FFF -> 0.00 mg/stroke, 32743 -> -0.24 mg/stroke)
     const injZero = Buffer.from([0x62, 0x55, 0x91, 0x7F, 0xFF]);
@@ -186,11 +200,45 @@ function checkDieselDecoders() {
     assert.strictEqual(D.decodeB47Did(0x5591, injNeg).injMg, -0.24);
     assert.strictEqual(D.decodeB47Did(0x5591, Buffer.from([0x62, 0x55, 0x91, 0xFF, 0xFF])), null);
 
-    // IBS: 0x40B5 SOH (26870 * 0.00305176 = 82%), 0x40AE sleep current (14 mA)
+    // IBS: 0x40B5 0x7FFF sentinel MUST NOT become 100%; prefer byte 19; fallback 0x59AA
     const sohBuf = Buffer.alloc(5);
     sohBuf[0] = 0x62; sohBuf[1] = 0x40; sohBuf[2] = 0xB5;
     sohBuf.writeInt16BE(26870, 3);
     assert.strictEqual(D.decodeIbsDid(0x40B5, sohBuf).sohPct, 82);
+
+    const sohSentinel = Buffer.alloc(25);
+    sohSentinel[0] = 0x62; sohSentinel[1] = 0x40; sohSentinel[2] = 0xB5;
+    sohSentinel.writeInt16BE(0x7FFF, 3); // Bosch SNA sentinel at offset 0
+    sohSentinel.writeInt8(68, 3 + 19);   // real SOH at offset 19
+    sohSentinel.writeInt8(80, 3 + 20);   // quality at offset 20
+    assert.strictEqual(D.decodeIbsDid(0x40B5, sohSentinel).sohPct, 68);
+
+    const sohBothInvalid = Buffer.alloc(25);
+    sohBothInvalid[0] = 0x62; sohBothInvalid[1] = 0x40; sohBothInvalid[2] = 0xB5;
+    sohBothInvalid.writeInt16BE(0x7FFF, 3);
+    sohBothInvalid.writeInt8(0x7F, 3 + 19);
+    sohBothInvalid.writeInt8(0, 3 + 20);
+    assert.strictEqual(D.decodeIbsDid(0x40B5, sohBothInvalid).sohPct, null);
+    assert.strictEqual(D.decodeIbsDid(0x59AA, Buffer.from([0x62, 0x59, 0xAA, 71])).sohPct, 71);
+    assert.strictEqual(D.decodeIbsDid(0x59AA, Buffer.from([0x62, 0x59, 0xAA, 0x7F])).sohPct, null);
+
+    // IBS: 0x40C4 8-byte crank voltage + odometer + battery temperature
+    const crankBuf = Buffer.alloc(11);
+    crankBuf[0] = 0x62; crankBuf[1] = 0x40; crankBuf[2] = 0xC4;
+    crankBuf.writeUInt8(77, 3 + 0);        // 7.7 V
+    crankBuf.writeUInt16BE(9576, 3 + 1);   // 95 760 km
+    crankBuf.writeInt8(2, 3 + 3);          // +2 C
+    crankBuf.writeUInt8(61, 3 + 4);        // 6.1 V
+    crankBuf.writeUInt16BE(7915, 3 + 5);   // 79 150 km
+    crankBuf.writeInt8(-11, 3 + 7);        // -11 C
+    assert.deepStrictEqual(D.decodeIbsDid(0x40C4, crankBuf), {
+        crankLastV: 7.7,
+        crankLastKm: 95760,
+        crankLastTempC: 2,
+        crankWorstV: 6.1,
+        crankWorstKm: 79150,
+        crankWorstTempC: -11,
+    });
     assert.strictEqual(D.decodeIbsDid(0x40AE, Buffer.from([0x62, 0x40, 0xAE, 14])).sleepMa, 14);
 
     // ZF 8HP (GSZFBCE): 0x6000 ATF u8-40, 0x413A & 0x4140 LITTLE-ENDIAN signed 5x int16
@@ -218,7 +266,7 @@ function checkDieselDecoders() {
     assert(Math.abs(xd.wearDeltaDeg - 1.4) < 0.05, 'unexpected wear delta: ' + xd.wearDeltaDeg);
     assert.strictEqual(xd.calCount, 28);
 
-    // SCR03 (2B) vs SCR04 (4B) D2E9 range decoding
+    // SCR03 (2B) vs SCR04 (4B) D2E9 range decoding + 0x4F3C/0x532B upstream NOx
     const scr03 = Buffer.alloc(5);
     scr03[0] = 0x62; scr03[1] = 0xD2; scr03[2] = 0xE9;
     scr03.writeUInt16BE(9500, 3);
@@ -228,7 +276,73 @@ function checkDieselDecoders() {
     scr04.writeUInt32BE(95000, 3);
     assert.strictEqual(D.decodeScrDid(0xD2E9, scr04).rangeKm, 9500);
 
-    console.log('ok   UDS 0x22 diesel decoders (DPF/B47/IBS/ZF8HP A-E LE/xDrive/SCR03-04) + read-only guard');
+    const noxCold = Buffer.alloc(5);
+    noxCold[0] = 0x62; noxCold[1] = 0x4F; noxCold[2] = 0x3C;
+    noxCold.writeUInt16BE(32767 - 200, 3); // Bosch cold dew-point sentinel -200 ppm
+    assert.strictEqual(D.decodeScrDid(0x4F3C, noxCold), null);
+    const noxAct = Buffer.alloc(5);
+    noxAct[0] = 0x62; noxAct[1] = 0x4F; noxAct[2] = 0x3C;
+    noxAct.writeUInt16BE(32767 + 185, 3);
+    assert.strictEqual(D.decodeScrDid(0x4F3C, noxAct).noxUpPpm, 185);
+    const noxRaw = Buffer.alloc(5);
+    noxRaw[0] = 0x62; noxRaw[1] = 0x53; noxRaw[2] = 0x2B;
+    noxRaw.writeUInt16BE(Math.round((140 + 100) / 0.03204395), 3);
+    assert.strictEqual(D.decodeScrDid(0x532B, noxRaw).noxUpPpm, 140);
+
+    console.log('ok   UDS 0x22 diesel decoders (DPF/B47/IBS/ZF8HP A-E LE/xDrive/SCR/NOx) + read-only guard');
+}
+
+function checkRefuelAndDriveLog() {
+    const { DriveLog } = require(path.join(ROOT, 'kit', 'runtime', 'drivelog.js'));
+    const { RefuelTracker, collectReadyDrives } = require(path.join(APP_DIR, 'refuel.js'));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mybmw_ref_'));
+    try {
+        // Real DriveLog instance: start -> drive -> stop -> collectReadyDrives
+        let t = 1700000000000;
+        const store = {};
+        const fakeSettings = { get: (k) => store[k], set: (k, v) => { store[k] = v; } };
+        const dl = new DriveLog({ settings: fakeSettings, key: 'd', channels: ['oil', 'coolant'], stats: true, now: () => t });
+        dl.rpm(800);
+        dl.value('oil', 45);
+        dl.value('coolant', 40);
+        for (let i = 0; i < 60; i++) {
+            t += 1000;
+            dl.rpm(1800);
+            dl.sample({ speed: 60, odo: 95000 + Math.floor(i / 60) });
+            if (i === 30) { dl.value('oil', 88); dl.value('coolant', 90); }
+        }
+        // Still running: must not be collected
+        assert.strictEqual(collectReadyDrives(dl, 10, t, 95001).length, 0);
+        // Stop engine and wait 31 s
+        dl.rpm(0);
+        t += 31000;
+        const ready = collectReadyDrives(dl, 7, t, 95001);
+        assert.strictEqual(ready.length, 1);
+        assert(ready[0].km >= 0.9 && ready[0].km <= 1.2, 'unexpected km: ' + ready[0].km);
+        assert(ready[0].secs >= 59 && ready[0].secs <= 95, 'unexpected secs: ' + ready[0].secs);
+        assert.strictEqual(ready[0].oilMax, 88);
+        assert.strictEqual(ready[0].coolMax, 90);
+        assert.strictEqual(ready[0].odo, 95001);
+
+        // RefuelTracker: anti-slosh settle guard + standing refuel + cross-ignition refuel
+        const rt = new RefuelTracker({ dataDir: tmp });
+        assert.strictEqual(rt.feed({ fuelL: 15, speed: 0, odo: 95100 }, 1000), null);
+        assert.strictEqual(rt.feed({ fuelL: 52, speed: 0, odo: 95100 }, 10000), null); // only 9s settled
+        const ev1 = rt.feed({ fuelL: 52, speed: 0, odo: 95100 }, 42000);             // 32s settled
+        assert(ev1 && ev1.addedL === 37 && ev1.beforeL === 15 && ev1.afterL === 52, 'standing refuel failed');
+        // Drive down to 20 L and park
+        assert.strictEqual(rt.feed({ fuelL: 20, speed: 60, odo: 95600 }, 100000), null);
+        rt.onPark();
+        // New instance simulating restart after parked refuel to 56 L
+        const rt2 = new RefuelTracker({ dataDir: tmp });
+        assert.strictEqual(rt2.feed({ fuelL: 56, speed: 0, odo: 95600 }, 200000), null);
+        const ev2 = rt2.feed({ fuelL: 56, speed: 0, odo: 95600 }, 235000);
+        assert(ev2 && ev2.addedL === 36 && ev2.beforeL === 20 && ev2.afterL === 56 && ev2.odo === 95600, 'parked refuel failed');
+
+        console.log('ok   DriveLog mapper & RefuelTracker (standing + parked + 30s settle)');
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
 }
 
 function getFreePort() {
@@ -317,8 +431,9 @@ async function checkCloudIntegration() {
         const pair = await httpJson('POST', base + '/api/v1/pwa/pair', { pairCode: client.pairCode(), label: 'G20 Test' }, { Cookie: cookie, 'X-CSRF-Token': csrf });
         assert.strictEqual(pair.status, 200);
 
-        // Enqueue a drive + send telemetry + faults (including a VIN that must be scrubbed!)
+        // Enqueue a drive + refuel + send telemetry + faults (including a VIN that must be scrubbed!)
         client.enqueueDrive({ driveId: 'drv_test_1', start: 1000, end: 2000, km: 12.3, secs: 600, vAvg: 60, oilMax: 92, coolMax: 88, odo: 50000 });
+        client.enqueueRefuel({ refuelId: 'ref_test_1', at: 2000, odo: 50000, beforeL: 12, afterL: 52, addedL: 40 });
         const r2 = await client.sync({
             city: 'nn',
             telemetry: { odo: 50000, rangeKm: 420, fuelL: 35, soc12: 81 },
@@ -328,6 +443,7 @@ async function checkCloudIntegration() {
         assert.strictEqual(r2.ok, true);
         assert.strictEqual(r2.paired, true);
         assert.strictEqual(client.queue.length, 0, 'drive queue must drain after ACK');
+        assert.strictEqual(client.refuelQueue.length, 0, 'refuel queue must drain after ACK');
 
         const st = await httpJson('GET', base + '/api/v1/pwa/state', undefined, { Cookie: cookie });
         assert.strictEqual(st.status, 200);
@@ -337,6 +453,8 @@ async function checkCloudIntegration() {
         assert.strictEqual(st.data.diesel.zf8hp.packs[0].pack, 'A');
         assert.strictEqual(st.data.diesel.zf8hp.packs[4].pack, 'E');
         assert.strictEqual(st.data.drives.length, 1);
+        assert.strictEqual(st.data.refuels.length, 1);
+        assert.strictEqual(st.data.refuels[0].addedL, 40);
         assert(!JSON.stringify(st.data).includes('WBA5V71050FH50831'), 'VIN must never be stored');
 
         // Verify real OpenSSL EPROTO -> sealed AES-256-GCM fallback end-to-end
@@ -395,6 +513,7 @@ async function checkCloudIntegration() {
     checkCyrillicGlyphs();
     checkBuildArtifacts();
     checkDieselDecoders();
+    checkRefuelAndDriveLog();
     if (process.argv.includes('--integration')) {
         await checkCloudIntegration();
     } else {

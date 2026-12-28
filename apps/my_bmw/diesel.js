@@ -27,8 +27,12 @@ const BG_DPF_POLL_MS = 25000;
 const SLOW_POLL_MS = 15000;
 const SAVE_THROTTLE_MS = 15000;
 const READ_TIMEOUT_MS = 1500;
+const DPF_SOOT_MAX_G = 38;
+const DPF_SOOT_SOON_G = 30;
+const SCHEMA_VER = 2;
 
 const DEMO_DIESEL = {
+    schemaVer: SCHEMA_VER,
     demo: true,
     cached: false,
     updatedAt: 0,
@@ -41,6 +45,7 @@ const DEMO_DIESEL = {
         regenReq: 0,
         regenLock: 0,
         pid8b: 0,
+        regenTriggerPct: 38,
         regenActive: false,
         regenState: 'idle',
         sinceKm: 310,
@@ -68,7 +73,7 @@ const DEMO_DIESEL = {
     },
     ibs: {
         voltageV: 14.38,
-        currentA: 6.4,
+        currentA: -6.4,
         tempC: 18,
         valid: 1,
         socPct: 79,
@@ -76,7 +81,11 @@ const DEMO_DIESEL = {
         capActAh: 74,
         capNomAh: 90,
         crankLastV: 10.4,
+        crankLastKm: 84200,
+        crankLastTempC: 16,
         crankWorstV: 9.8,
+        crankWorstKm: 79150,
+        crankWorstTempC: -11,
         sleepMa: 14,
         violation: 0,
     },
@@ -142,6 +151,7 @@ function createEmptyState() {
         packs.push({ pack: PACKS[i], fillPressMbar: null, fillTimeMs: null, pressCount: null, timeCount: null });
     }
     return {
+        schemaVer: SCHEMA_VER,
         demo: false,
         cached: false,
         updatedAt: 0,
@@ -154,6 +164,7 @@ function createEmptyState() {
             regenReq: null,
             regenLock: null,
             pid8b: null,
+            regenTriggerPct: null,
             regenActive: false,
             regenState: 'idle',
             sinceKm: null,
@@ -189,7 +200,11 @@ function createEmptyState() {
             capActAh: null,
             capNomAh: null,
             crankLastV: null,
+            crankLastKm: null,
+            crankLastTempC: null,
             crankWorstV: null,
+            crankWorstKm: null,
+            crankWorstTempC: null,
             sleepMa: null,
             violation: null,
         },
@@ -247,16 +262,26 @@ function deriveRegenState(dpf) {
         (egtCat !== null && egtCat >= 540 && regenReq !== null && regenReq > 0);
     if (active) return { regenActive: true, regenState: 'active' };
     if (regenLock !== null && regenLock > 0) return { regenActive: false, regenState: 'blocked' };
-    if ((regenReq !== null && regenReq > 0) || (sootG !== null && sootG >= 24.0)) {
+    if ((regenReq !== null && regenReq > 0) ||
+        (isFiniteNum(dpf.regenTriggerPct) && dpf.regenTriggerPct >= 80) ||
+        (sootG !== null && sootG >= DPF_SOOT_SOON_G)) {
         return { regenActive: false, regenState: 'requested' };
     }
     return { regenActive: false, regenState: 'idle' };
 }
 
-function decodeDpfDid(did, uds) {
+function decodeDpfDid(did, uds, ambientHpa) {
     const p = extractDidPayload(did, uds);
     if (!p) return null;
     let raw;
+    if (did === 0x5371) {
+        if (p.length < 2) return null;
+        raw = p.readUInt16BE(0);
+        if (raw === 0x0000 || raw >= 0xFFFE) return null;
+        const pct = (raw - 32767) * (100.0 / 255.0);
+        if (pct < -5) return null;
+        return { regenTriggerPct: inRange(Math.max(0, pct), 0, 200, 0) };
+    }
     if (did === 0x44BE) {
         if (p.length < 2) return null;
         raw = p.readUInt16BE(0);
@@ -339,7 +364,11 @@ function decodeDpfDid(did, uds) {
         if (p.length < 2) return null;
         raw = p.readUInt16BE(0);
         if (raw === 0xFFFF) return null;
-        return { backHpa: inRange(raw, 0, 2500, 0) };
+        if (raw >= 600) {
+            const amb = (isFiniteNum(ambientHpa) && ambientHpa >= 500 && ambientHpa <= 1150) ? ambientHpa : 1013;
+            return { backHpa: inRange(raw - amb, -30, 1500, 0) };
+        }
+        return { backHpa: inRange(raw, 0, 1500, 0) };
     }
     if (did === 0x4347) {
         if (p.length < 2) return null;
@@ -447,11 +476,28 @@ function decodeIbsDid(did, uds) {
     }
     if (did === 0x40B5) {
         if (p.length < 2) return null;
-        let soh = inRange(Math.round(p.readInt16BE(0) * 0.00305176), 1, 100, 0);
-        if (soh === null && p.length >= 20) {
-            soh = inRange(p.readInt8(19), 1, 100, 0);
+        let soh = null;
+        if (p.length >= 20) {
+            const b19 = p.readInt8(19);
+            const q20 = p.length >= 21 ? p.readInt8(20) : 100;
+            if (!(b19 === 100 && q20 <= 0)) {
+                soh = inRange(b19, 1, 100, 0);
+            }
+        }
+        if (soh === null && p.length >= 2) {
+            const raw0 = p.readInt16BE(0);
+            // 0x7FFF (32767) is Bosch SNA/uninitialized sentinel; previously rounded to 100%
+            if (raw0 > 0 && raw0 < 0x7FF8) {
+                soh = inRange(Math.round(raw0 * 0.00305176), 1, 100, 0);
+            }
         }
         return { sohPct: soh };
+    }
+    if (did === 0x59AA) {
+        if (p.length < 1) return null;
+        const raw = p.readInt8(0);
+        if (raw === 0x7F || raw <= 0) return { sohPct: null };
+        return { sohPct: inRange(raw, 1, 100, 0) };
     }
     if (did === 0x40AC) {
         if (p.length < 1) return null;
@@ -468,10 +514,18 @@ function decodeIbsDid(did, uds) {
     if (did === 0x40C4) {
         if (p.length < 5) return null;
         const lastRaw = p.readUInt8(0);
+        const lastKmRaw = p.readUInt16BE(1);
+        const lastTempRaw = p.readInt8(3);
         const worstRaw = p.readUInt8(4);
+        const worstKmRaw = p.length >= 7 ? p.readUInt16BE(5) : 0xFFFF;
+        const worstTempRaw = p.length >= 8 ? p.readInt8(7) : 0x7F;
         return {
             crankLastV: (lastRaw === 0 || lastRaw === 0xFF) ? null : inRange(lastRaw * 0.1, 3.0, 15.0, 1),
+            crankLastKm: (lastKmRaw === 0 || lastKmRaw === 0xFFFF) ? null : inRange(lastKmRaw * 10, 0, 2000000, 0),
+            crankLastTempC: (lastTempRaw === 0x7F || lastTempRaw === -128) ? null : inRange(lastTempRaw, -45, 100, 0),
             crankWorstV: (worstRaw === 0 || worstRaw === 0xFF) ? null : inRange(worstRaw * 0.1, 3.0, 15.0, 1),
+            crankWorstKm: (worstKmRaw === 0 || worstKmRaw === 0xFFFF) ? null : inRange(worstKmRaw * 10, 0, 2000000, 0),
+            crankWorstTempC: (worstTempRaw === 0x7F || worstTempRaw === -128) ? null : inRange(worstTempRaw, -45, 100, 0),
         };
     }
     if (did === 0x40AE) {
@@ -588,29 +642,61 @@ function decodeScrDid(did, uds) {
         if (raw === 0xFFFF) return null;
         return { tankTempC: inRange(raw * 0.0625 - 273.15, -45, 100, 0) };
     }
+    if (did === 0x4F3C) {
+        if (p.length < 2) return null;
+        raw = p.readUInt16BE(0);
+        if (raw === 0x0000 || raw >= 0xFFFE) return null;
+        const v = raw - 32767.0;
+        if (v < -5 || v > 2500) return null;
+        return { noxUpPpm: inRange(Math.max(0, v), 0, 2500, 0) };
+    }
+    if (did === 0x532B) {
+        if (p.length < 2) return null;
+        raw = p.readUInt16BE(0);
+        if (raw === 0x0000 || raw >= 0xFFFE) return null;
+        const v = raw * 0.03204395 - 100.0;
+        if (v < -5 || v > 2500) return null;
+        return { noxUpPpm: inRange(Math.max(0, v), 0, 2500, 0) };
+    }
     if (did === 0x450A) {
         if (p.length < 2) return null;
         raw = p.readUInt16BE(0);
-        if (raw >= 0xFFFE) return null;
-        return { noxUpPpm: inRange(raw * 0.03204395 - 100.0, 0, 1500, 0) };
+        if (raw === 0x0000 || raw >= 0xFFFE) return null;
+        const v = raw * 0.03204395 - 100.0;
+        if (v < -5 || v > 2500) return null;
+        return { noxUpPpm: inRange(Math.max(0, v), 0, 2500, 0) };
     }
     if (did === 0x4472) {
         if (p.length < 2) return null;
         raw = p.readUInt16BE(0);
-        if (raw >= 0xFFFE) return null;
-        return { noxUpPpm: inRange(raw * 0.02594034 - 50.0, 0, 1500, 0) };
+        if (raw === 0x0000 || raw >= 0xFFFE) return null;
+        const v = raw * 0.02594034 - 50.0;
+        if (v < -5 || v > 2500) return null;
+        return { noxUpPpm: inRange(Math.max(0, v), 0, 2500, 0) };
     }
     if (did === 0x4508) {
         if (p.length < 2) return null;
         raw = p.readUInt16BE(0);
-        if (raw >= 0xFFFE) return null;
-        return { noxDownPpm: inRange(raw * 0.03204395 - 100.0, 0, 1500, 0) };
+        if (raw === 0x0000 || raw >= 0xFFFE) return null;
+        const v = raw * 0.03204395 - 100.0;
+        if (v < -5 || v > 2500) return null;
+        return { noxDownPpm: inRange(Math.max(0, v), 0, 2500, 0) };
     }
     if (did === 0x4471) {
         if (p.length < 2) return null;
         raw = p.readUInt16BE(0);
-        if (raw >= 0xFFFE) return null;
-        return { noxDownPpm: inRange(raw * 0.02594034 - 50.0, 0, 1500, 0) };
+        if (raw === 0x0000 || raw >= 0xFFFE) return null;
+        const v = raw * 0.02594034 - 50.0;
+        if (v < -5 || v > 2500) return null;
+        return { noxDownPpm: inRange(Math.max(0, v), 0, 2500, 0) };
+    }
+    if (did === 0x4F38) {
+        if (p.length < 2) return null;
+        raw = p.readUInt16BE(0);
+        if (raw === 0x0000 || raw >= 0xFFFE) return null;
+        const v = raw - 32767.0;
+        if (v < -5 || v > 2500) return null;
+        return { noxDownPpm: inRange(Math.max(0, v), 0, 2500, 0) };
     }
     if (did === 0x532D) {
         if (p.length < 2) return null;
@@ -647,6 +733,7 @@ class DieselDiag {
         this.lastSlowAt = {};
         this.lastBgDpfAt = 0;
         this.lastFgAt = 0;
+        this.bgSummaryDone = false;
         this.scrMisses = 0;
         this.timer = null;
 
@@ -662,6 +749,12 @@ class DieselDiag {
                 Object.assign(base.dpf, raw.dpf);
                 if (raw.b47) Object.assign(base.b47, raw.b47);
                 if (raw.ibs) Object.assign(base.ibs, raw.ibs);
+                if (!raw.schemaVer || raw.schemaVer < SCHEMA_VER) {
+                    // Purge stale v1.1.1 Bosch 0x7FFF->100% SOH and absolute 1156 hPa backpressure
+                    base.ibs.sohPct = null;
+                    base.dpf.backHpa = null;
+                }
+                base.schemaVer = SCHEMA_VER;
                 if (raw.zf8hp) {
                     if (isFiniteNum(raw.zf8hp.atfTempC)) base.zf8hp.atfTempC = raw.zf8hp.atfTempC;
                     if (Array.isArray(raw.zf8hp.packs) && raw.zf8hp.packs.length === 5) {
@@ -735,8 +828,9 @@ class DieselDiag {
             if (this.link && this.link.cancel) this.link.cancel();
             this._saveCache(true);
         } else if (prev !== null && prev <= 3 && this.vehicleState >= 7) {
-            // New ignition cycle: re-probe SCR and wake skipped ECUs
+            // New ignition cycle: re-probe SCR, wake skipped ECUs, and read summary DIDs once
             this.scrMisses = 0;
+            this.bgSummaryDone = false;
             this.state.scr.probed = false;
             if (this.link && this.link.wake) this.link.wake();
             this.lastBgDpfAt = 0;
@@ -810,21 +904,29 @@ class DieselDiag {
     }
 
     async _pollDpf(link, includeSlow) {
-        const fast = [0x44BE, 0x44C1, 0x44BB, 0x5372, 0x44C2, 0x44BF, 0x44F8, 0x44C4, 0x4347, 0x434A];
+        const fast = [0x44BE, 0x44C1, 0x44BB, 0x5372, 0x5371, 0x44C2, 0x44BF, 0x44F8, 0x44C4, 0x4347, 0x434A];
         const slow = [0x44AC, 0x44BD, 0x4C78, 0x44B7, 0x5370, 0x44B8];
         const list = includeSlow ? fast.concat(slow) : fast;
         let gotAny = false;
         for (let i = 0; i < list.length; i++) {
             const did = list[i];
+            if (did === 0x44C4 && this.state.b47.ambientHpa === null) {
+                const ambUds = await this._readDid(link, ECU_DDE, 0x4CF0);
+                if (ambUds === undefined) return gotAny;
+                const ambDec = decodeB47Did(0x4CF0, ambUds);
+                if (ambDec && ambDec.ambientHpa !== null) {
+                    this.state.b47.ambientHpa = ambDec.ambientHpa;
+                }
+            }
             const uds = await this._readDid(link, ECU_DDE, did);
             if (uds === undefined) return gotAny;
-            let dec = decodeDpfDid(did, uds);
+            let dec = decodeDpfDid(did, uds, this.state.b47.ambientHpa);
             if (!dec && did === 0x44F8) {
                 const fb1 = await this._readDid(link, ECU_DDE, 0x44ED);
-                if (fb1 !== undefined) dec = decodeDpfDid(0x44ED, fb1);
+                if (fb1 !== undefined) dec = decodeDpfDid(0x44ED, fb1, this.state.b47.ambientHpa);
             } else if (!dec && did === 0x4347) {
                 const fb2 = await this._readDid(link, ECU_DDE, 0x4465);
-                if (fb2 !== undefined) dec = decodeDpfDid(0x4465, fb2);
+                if (fb2 !== undefined) dec = decodeDpfDid(0x4465, fb2, this.state.b47.ambientHpa);
             }
             if (dec) {
                 Object.assign(this.state.dpf, dec);
@@ -840,17 +942,48 @@ class DieselDiag {
     }
 
     async _pollDpfLight(link) {
-        const core = [0x44BE, 0x44C1, 0x44BB, 0x5372, 0x434A, 0x44BF];
+        const core = [0x44BE, 0x44C1, 0x44BB, 0x5372, 0x5371, 0x434A, 0x44BF];
         let gotAny = false;
         for (let i = 0; i < core.length; i++) {
             const did = core[i];
             const uds = await this._readDid(link, ECU_DDE, did);
             if (uds === undefined) return gotAny;
-            const dec = decodeDpfDid(did, uds);
+            const dec = decodeDpfDid(did, uds, this.state.b47.ambientHpa);
             if (dec) {
                 Object.assign(this.state.dpf, dec);
                 gotAny = true;
             }
+        }
+        if (!this.bgSummaryDone && this._canPollNow()) {
+            const summary = [0x44BD, 0x4C78, 0x5370, 0x44B8, 0x44F8];
+            for (let j = 0; j < summary.length; j++) {
+                const sDid = summary[j];
+                const sUds = await this._readDid(link, ECU_DDE, sDid);
+                if (sUds === undefined) break;
+                let sDec = decodeDpfDid(sDid, sUds, this.state.b47.ambientHpa);
+                if (!sDec && sDid === 0x44F8) {
+                    const sFb = await this._readDid(link, ECU_DDE, 0x44ED);
+                    if (sFb !== undefined) sDec = decodeDpfDid(0x44ED, sFb, this.state.b47.ambientHpa);
+                }
+                if (sDec) {
+                    Object.assign(this.state.dpf, sDec);
+                    gotAny = true;
+                }
+            }
+            if (this.state.scr.present && this._canPollNow()) {
+                const scrSummary = [0xD4D0, 0xD2E9];
+                for (let k = 0; k < scrSummary.length; k++) {
+                    const scDid = scrSummary[k];
+                    const scUds = await this._readDid(link, ECU_SCR, scDid);
+                    if (scUds === undefined) break;
+                    const scDec = decodeScrDid(scDid, scUds);
+                    if (scDec) {
+                        Object.assign(this.state.scr, scDec);
+                        gotAny = true;
+                    }
+                }
+            }
+            this.bgSummaryDone = true;
         }
         if (gotAny) {
             const rg = deriveRegenState(this.state.dpf);
@@ -907,6 +1040,16 @@ class DieselDiag {
             if (dec) {
                 Object.assign(this.state.ibs, dec);
                 gotAny = true;
+            }
+        }
+        if (includeSlow && this.state.ibs.sohPct === null && this._canPollNow()) {
+            const fbSoh = await this._readDid(link, ECU_DDE, 0x59AA);
+            if (fbSoh !== undefined) {
+                const decSoh = decodeIbsDid(0x59AA, fbSoh);
+                if (decSoh && decSoh.sohPct !== null) {
+                    this.state.ibs.sohPct = decSoh.sohPct;
+                    gotAny = true;
+                }
             }
         }
         return gotAny;
@@ -998,22 +1141,35 @@ class DieselDiag {
             const dec = decodeScrDid(did, uds);
             if (dec) Object.assign(this.state.scr, dec);
         }
-        const ddeDids = [
-            [0x450A, 0x4472],
-            [0x4508, 0x4471],
-            [0x532D, null],
-            [0x434D, null],
-        ];
-        for (let j = 0; j < ddeDids.length; j++) {
-            const pair = ddeDids[j];
-            const uds = await this._readDid(link, ECU_DDE, pair[0]);
-            if (uds === undefined) return gotAny;
-            let dec = decodeScrDid(pair[0], uds);
-            if (!dec && pair[1]) {
-                const fb = await this._readDid(link, ECU_DDE, pair[1]);
-                if (fb !== undefined) dec = decodeScrDid(pair[1], fb);
+        const noxUpCandidates = [0x4F3C, 0x532B, 0x450A, 0x4472];
+        for (let u = 0; u < noxUpCandidates.length; u++) {
+            const uDid = noxUpCandidates[u];
+            const uUds = await this._readDid(link, ECU_DDE, uDid);
+            if (uUds === undefined) return gotAny;
+            const uDec = decodeScrDid(uDid, uUds);
+            if (uDec && uDec.noxUpPpm !== null) {
+                this.state.scr.noxUpPpm = uDec.noxUpPpm;
+                break;
             }
-            if (dec) Object.assign(this.state.scr, dec);
+        }
+        const noxDownCandidates = [0x4508, 0x4471, 0x4F38];
+        for (let d = 0; d < noxDownCandidates.length; d++) {
+            const dDid = noxDownCandidates[d];
+            const dUds = await this._readDid(link, ECU_DDE, dDid);
+            if (dUds === undefined) return gotAny;
+            const dDec = decodeScrDid(dDid, dUds);
+            if (dDec && dDec.noxDownPpm !== null) {
+                this.state.scr.noxDownPpm = dDec.noxDownPpm;
+                break;
+            }
+        }
+        const extraDde = [0x532D, 0x434D];
+        for (let j = 0; j < extraDde.length; j++) {
+            const eDid = extraDde[j];
+            const eUds = await this._readDid(link, ECU_DDE, eDid);
+            if (eUds === undefined) return gotAny;
+            const eDec = decodeScrDid(eDid, eUds);
+            if (eDec) Object.assign(this.state.scr, eDec);
         }
         return gotAny;
     }
@@ -1021,6 +1177,7 @@ class DieselDiag {
     async refreshNow(viewName) {
         if (viewName) this.view = viewName;
         this.scrMisses = 0;
+        this.bgSummaryDone = false;
         this.state.scr.probed = false;
         this.lastSlowAt = {};
         this.lastFgAt = 0;
@@ -1095,6 +1252,9 @@ module.exports = {
     ECU_EGS,
     ECU_LMV,
     ECU_SCR,
+    DPF_SOOT_MAX_G,
+    DPF_SOOT_SOON_G,
+    SCHEMA_VER,
     extractDidPayload,
     deriveRegenState,
     decodeDpfDid,

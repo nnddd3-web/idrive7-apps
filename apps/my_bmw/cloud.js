@@ -127,12 +127,15 @@ class CloudClient {
         this.endpoint = Object.assign({}, DEFAULT_ENDPOINT, opts.endpoint || {});
         this.authFile = path.join(this.dataDir, 'my_bmw_auth.json');
         this.queueFile = path.join(this.dataDir, 'my_bmw_queue.json');
+        this.refuelQueueFile = path.join(this.dataDir, 'my_bmw_refuels.json');
         this.weatherFile = path.join(this.dataDir, 'my_bmw_weather.json');
         this.stateFile = path.join(this.dataDir, 'my_bmw_cloud_state.json');
 
         this.auth = this._loadOrCreateAuth();
         this.queue = readJsonSafe(this.queueFile, []);
         if (!Array.isArray(this.queue)) this.queue = [];
+        this.refuelQueue = readJsonSafe(this.refuelQueueFile, []);
+        if (!Array.isArray(this.refuelQueue)) this.refuelQueue = [];
         this.weather = readJsonSafe(this.weatherFile, null);
         const savedState = readJsonSafe(this.stateFile, {});
         this.paired = !!savedState.paired;
@@ -192,6 +195,14 @@ class CloudClient {
         }
     }
 
+    _saveRefuelQueue() {
+        try {
+            writeAtomic(this.refuelQueueFile, JSON.stringify(this.refuelQueue));
+        } catch (e) {
+            this.log.warn('my_bmw refuel queue save: ' + (e && e.message || e));
+        }
+    }
+
     _saveWeather() {
         if (!this.weather) return;
         try {
@@ -223,6 +234,16 @@ class CloudClient {
         this._saveQueue();
     }
 
+    enqueueRefuel(refuel) {
+        if (!refuel || !refuel.refuelId) return;
+        const clean = scrubVin(refuel, null);
+        const idx = this.refuelQueue.findIndex(function (r) { return r && r.refuelId === clean.refuelId; });
+        if (idx >= 0) this.refuelQueue[idx] = clean;
+        else this.refuelQueue.push(clean);
+        while (this.refuelQueue.length > MAX_QUEUE) this.refuelQueue.shift();
+        this._saveRefuelQueue();
+    }
+
     _rawPost(mod, options, bodyStr) {
         return new Promise(function (resolve, reject) {
             const buf = Buffer.from(bodyStr, 'utf8');
@@ -231,7 +252,7 @@ class CloudClient {
             options.headers = Object.assign({}, options.headers || {}, {
                 'Content-Type': 'application/json',
                 'Content-Length': buf.length,
-                'User-Agent': 'MyBMW-iDrive7/1.1.1',
+                'User-Agent': 'MyBMW-iDrive7/1.1.2',
             });
 
             let settled = false;
@@ -414,12 +435,14 @@ class CloudClient {
         this.busy = true;
         try {
             const batchDrives = this.queue.slice(0, 10);
+            const batchRefuels = this.refuelQueue.slice(0, 10);
             const cleanPayload = scrubVin({
                 city: payload.city || 'nn',
                 telemetry: payload.telemetry || null,
                 faults: payload.faults || null,
                 diesel: payload.diesel || null,
                 drives: batchDrives,
+                refuels: batchRefuels,
             }, null);
             const bodyStr = JSON.stringify(cleanPayload);
 
@@ -490,8 +513,15 @@ class CloudClient {
                     this.queue = this.queue.filter(function (d) { return d && !ackSet[d.driveId]; });
                     this._saveQueue();
                 }
+                const ackedRefuels = Array.isArray(res.data.ackedRefuels) ? res.data.ackedRefuels : [];
+                if (ackedRefuels.length) {
+                    const rAckSet = {};
+                    ackedRefuels.forEach(function (id) { rAckSet[id] = 1; });
+                    this.refuelQueue = this.refuelQueue.filter(function (r) { return r && !rAckSet[r.refuelId]; });
+                    this._saveRefuelQueue();
+                }
                 this._saveState();
-                return { ok: true, paired: true, weather: this.weather, acked: acked, route: routeName };
+                return { ok: true, paired: true, weather: this.weather, acked: acked, ackedRefuels: ackedRefuels, route: routeName };
             }
 
             this.lastError = 'HTTP ' + res.status;

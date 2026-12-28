@@ -12,9 +12,12 @@ const { DriveLog } = require('./kit/drivelog');
 const { watchCondition } = require('./kit/condition');
 const { getLanguage } = require('./kit/i18n');
 const qr = require('./kit/qr');
-const { CloudClient } = require('./cloud');
+const fs = require('fs');
+const path = require('path');
+const { CloudClient, writeAtomic } = require('./cloud');
 const { FaultScanner, asciiClean } = require('./faults');
-const { DieselDiag, PACKS } = require('./diesel');
+const { DieselDiag, PACKS, DPF_SOOT_MAX_G, DPF_SOOT_SOON_G } = require('./diesel');
+const { RefuelTracker, collectReadyDrives } = require('./refuel');
 const { getStrings } = require('./ui_strings');
 
 const W = 1600, H = 520;
@@ -128,6 +131,39 @@ async function background(bg) {
         seenData: false,
     };
 
+    const extrasFile = bg.dataDir ? path.join(bg.dataDir, 'my_bmw_extras.json') : '';
+    let lastExtrasSaveAt = 0;
+    try {
+        if (extrasFile) {
+            const ex = JSON.parse(fs.readFileSync(extrasFile, 'utf8'));
+            if (ex && typeof ex === 'object') {
+                if (ex.tyres && typeof ex.tyres === 'object') {
+                    TYRES.forEach(function (k) {
+                        const row = ex.tyres[k];
+                        if (row && typeof row === 'object') {
+                            if (G.isNum(row.pressure)) live.tyres[k].pressure = row.pressure;
+                            if (G.isNum(row.target)) live.tyres[k].target = row.target;
+                            if (G.isNum(row.temp)) live.tyres[k].temp = row.temp;
+                        }
+                    });
+                }
+                if (Array.isArray(ex.cbs) && ex.cbs.length) live.cbs = ex.cbs;
+            }
+        }
+    } catch (e) { /* no cached extras yet */ }
+
+    function saveExtras(force) {
+        if (!extrasFile) return;
+        const now = Date.now();
+        if (!force && (now - lastExtrasSaveAt) < 30000) return;
+        lastExtrasSaveAt = now;
+        try {
+            writeAtomic(extrasFile, JSON.stringify({ tyres: live.tyres, cbs: live.cbs }));
+        } catch (e) {
+            log.warn('my_bmw extras save: ' + (e && e.message || e));
+        }
+    }
+
     const drives = new DriveLog({
         settings: settings,
         key: 'mybmw_drives',
@@ -136,7 +172,9 @@ async function background(bg) {
         stats: true,
         keep: 20,
     });
-    let lastDriveCount = drives.drives().length;
+    const savedSynced = settings.get('mybmw_drives_synced_v2');
+    const syncedDrives = (savedSynced && typeof savedSynced === 'object' && !Array.isArray(savedSynced)) ? Object.assign({}, savedSynced) : {};
+    const refuels = new RefuelTracker({ dataDir: bg.dataDir, log: log });
 
     const sc = function (raw, f, o, bad) {
         return typeof raw === 'number' && raw !== bad ? raw * f + o : null;
@@ -207,6 +245,8 @@ async function background(bg) {
             scanner.scan({ demo: settings.get('demo') }).catch(function () {});
         } else if (n <= 3) {
             ignScanned = false;
+            saveExtras(true);
+            refuels.onPark();
         }
     });
 
@@ -236,7 +276,7 @@ async function background(bg) {
         const mode = settings.get('demo') || 'auto';
         const isDemo = mode === 'on' || (mode === 'auto' && !live.seenData);
         const intervalMs = Math.max(2, Number(settings.get('syncMin')) || 5) * 60 * 1000;
-        if (!force && cloud.lastSyncAt && (Date.now() - cloud.lastSyncAt) < intervalMs && !cloud.queue.length) {
+        if (!force && cloud.lastSyncAt && (Date.now() - cloud.lastSyncAt) < intervalMs && !cloud.queue.length && !cloud.refuelQueue.length) {
             return Promise.resolve({ ok: false, skipped: true });
         }
         return cloud.sync({
@@ -249,26 +289,43 @@ async function background(bg) {
 
     const driveTimer = setInterval(function () {
         if (!live.seenData) return;
+        const now = Date.now();
         drives.sample({ speed: live.speed, odo: live.odo });
-        const list = drives.drives();
-        if (list.length !== lastDriveCount) {
-            const added = list.length > lastDriveCount ? list[list.length - 1] : null;
-            lastDriveCount = list.length;
-            if (added && added.at) {
-                cloud.enqueueDrive({
-                    driveId: 'drv_' + added.at,
-                    start: added.start || added.at,
-                    end: added.end || added.at,
-                    km: added.km,
-                    secs: added.secs,
-                    vAvg: added.vAvg,
-                    vMax: added.vMax,
-                    oilMax: added.oilMax,
-                    coolMax: added.coolMax,
-                    odo: live.odo,
-                });
-                runSync(true).catch(function () {});
+        let needSync = false;
+
+        if (!isDemoModeFn()) {
+            const ready = collectReadyDrives(drives, live.vehicleState, now, live.odo);
+            let syncedChanged = false;
+            for (let i = 0; i < ready.length; i++) {
+                const drv = ready[i];
+                if (syncedDrives[drv.driveId] === drv.end) continue;
+                syncedDrives[drv.driveId] = drv.end;
+                cloud.enqueueDrive(drv);
+                syncedChanged = true;
+                needSync = true;
             }
+            if (syncedChanged) {
+                const keys = Object.keys(syncedDrives);
+                if (keys.length > 60) {
+                    keys.sort(function (a, b) { return (syncedDrives[a] || 0) - (syncedDrives[b] || 0); });
+                    for (let j = 0; j < keys.length - 60; j++) delete syncedDrives[keys[j]];
+                }
+                settings.set('mybmw_drives_synced_v2', syncedDrives);
+            }
+
+            const refuelEv = refuels.feed({
+                fuelL: live.fuelL,
+                speed: live.speed,
+                odo: live.odo,
+                vehicleState: live.vehicleState,
+            }, now);
+            if (refuelEv) {
+                cloud.enqueueRefuel(refuelEv);
+                needSync = true;
+            }
+        }
+        if (needSync) {
+            runSync(true).catch(function () {});
         }
     }, 1000);
     if (driveTimer.unref) driveTimer.unref();
@@ -286,7 +343,7 @@ async function background(bg) {
     }, 20 * 1000);
     if (retryTimer.unref) retryTimer.unref();
 
-    return { cloud: cloud, scanner: scanner, diesel: diesel, live: live, buildTelemetry: buildTelemetry, runSync: runSync };
+    return { cloud: cloud, scanner: scanner, diesel: diesel, live: live, saveExtras: saveExtras, buildTelemetry: buildTelemetry, runSync: runSync };
 }
 
 /* ---------------- Foreground UI (6 tabs + Home-screen widget) ---------------- */
@@ -348,19 +405,31 @@ mgu.run({
                 extraSubs = Promise.all([
                     Promise.resolve(ctx.signals.watch(TPMS, '1', {
                         statusTyrePressure: function (v) {
-                            TYRES.forEach(function (k) { live.tyres[k].pressure = tyreP(v && v['actualValuePressureTyre' + k + 'H']); });
+                            TYRES.forEach(function (k) {
+                                const p = tyreP(v && v['actualValuePressureTyre' + k + 'H']);
+                                if (p !== null) live.tyres[k].pressure = p;
+                            });
+                            bgd.saveExtras(false);
                         },
                         statusTargetTyrePressure: function (v) {
-                            TYRES.forEach(function (k) { live.tyres[k].target = tyreP(v && v['targetPressureTyre' + k + 'H']); });
+                            TYRES.forEach(function (k) {
+                                const tg = tyreP(v && v['targetPressureTyre' + k + 'H']);
+                                if (tg !== null) live.tyres[k].target = tg;
+                            });
+                            bgd.saveExtras(false);
                         },
                         statusTyreTemperature: function (v) {
-                            TYRES.forEach(function (k) { live.tyres[k].temp = tyreT(v && v['actualValueTemperatureTyre' + k + 'H']); });
+                            TYRES.forEach(function (k) {
+                                const tp = tyreT(v && v['actualValueTemperatureTyre' + k + 'H']);
+                                if (tp !== null) live.tyres[k].temp = tp;
+                            });
+                            bgd.saveExtras(false);
                         },
                     }, log, { pollMs: 10000 })).catch(function () { return null; }),
                     Promise.resolve(ctx.signals.watch(KOMBI_2, '1', {
                         cbsDataServiceList: function (v) {
                             const arr = Array.isArray(v) ? v : (v && (v.cbsDataServiceList || v.value)) || [];
-                            live.cbs = arr.map(function (e) {
+                            const parsed = arr.map(function (e) {
                                 const it = findKey(e, 'cBSIdentifier') || {};
                                 const c = it.cBSColor;
                                 return {
@@ -371,6 +440,10 @@ mgu.run({
                                     date: safeText(it.cBSServiceDate, 30),
                                 };
                             }).filter(function (e) { return e.id !== undefined && e.name; });
+                            if (parsed.length) {
+                                live.cbs = parsed;
+                                bgd.saveExtras(false);
+                            }
                         },
                     }, log)).catch(function () { return null; }),
                     Promise.resolve(ctx.signals.watch(VEH, '1', {
@@ -448,7 +521,11 @@ mgu.run({
             if (!dpf) return { text: '--', color: t.dim };
             if (dpf.regenActive || dpf.regenState === 'active') return { text: S.dpfRegen, color: t.crit };
             if (dpf.regenState === 'blocked') return { text: S.dpfBlocked, color: t.crit };
-            if (dpf.regenState === 'requested' || (G.isNum(dpf.sootG) && dpf.sootG >= 20)) return { text: S.dpfSoon, color: t.warn };
+            if (dpf.regenState === 'requested' ||
+                (G.isNum(dpf.regenTriggerPct) && dpf.regenTriggerPct >= 80) ||
+                (G.isNum(dpf.sootG) && dpf.sootG >= DPF_SOOT_SOON_G)) {
+                return { text: S.dpfSoon, color: t.warn };
+            }
             return { text: S.dpfNorm, color: GO };
         }
 
@@ -527,7 +604,7 @@ mgu.run({
             const dpf = ds && ds.dpf ? ds.dpf : null;
             const db = dpfBadgeInfo(dpf, t);
             const sootVal = dpf && G.isNum(dpf.sootG) ? dpf.sootG : null;
-            const sootMax = 26;
+            const sootMax = DPF_SOOT_MAX_G;
             const sootPct = sootVal !== null ? G.clamp(sootVal / sootMax, 0, 1) : 0;
             cv.roundRect(800, 328, 744, 86, 12, t.panelTop);
             cv.strokeRoundRect(800, 328, 744, 86, 12, 1, dpf && dpf.regenActive ? t.crit : t.panelEdge);
@@ -571,8 +648,8 @@ mgu.run({
             G.panel(cv, t, 24, 58, 504, 396, S.dpfLoadTitle);
             cv.text(S.dpfSootMeas, 48, 128, 19, t.dim, { font: 'bold', literal: true });
             const sw = cv.text(fmtNum(dpf.sootG, 1), 48, 194, 62, db.color, { font: 'num', literal: true });
-            cv.text(S.gUnit + ' / 26 ' + S.gUnit, 58 + sw, 194, 22, t.dim, { font: 'bold', literal: true });
-            const sPct = G.isNum(dpf.sootG) ? G.clamp(dpf.sootG / 26, 0, 1) : 0;
+            cv.text(S.gUnit + ' / ' + DPF_SOOT_MAX_G + ' ' + S.gUnit, 58 + sw, 194, 22, t.dim, { font: 'bold', literal: true });
+            const sPct = G.isNum(dpf.sootG) ? G.clamp(dpf.sootG / DPF_SOOT_MAX_G, 0, 1) : 0;
             cv.roundRect(48, 212, 456, 14, 7, t.track);
             if (sPct > 0) cv.roundRect(48, 212, Math.max(12, Math.round(456 * sPct)), 14, 7, db.color);
 
@@ -697,22 +774,34 @@ mgu.run({
             const capStr = (G.isNum(ibs.capActAh) ? Math.round(ibs.capActAh) : '--') + ' / ' + (G.isNum(ibs.capNomAh) ? Math.round(ibs.capNomAh) : '--') + ' ' + S.ah;
             cv.text(capStr, 452, 392, 34, t.text, { font: 'bold', literal: true });
 
-            // Right card: Live V/A/T, Crank drop, Sleep current
+            // Right card: Live V/A/T, Crank drop + context, Sleep current
             cv.roundRect(816, 128, 732, 310, 14, t.panelTop);
             cv.strokeRoundRect(816, 128, 732, 310, 14, 1, t.panelEdge);
-            const vcStr = (G.isNum(ibs.voltageV) ? ibs.voltageV.toFixed(2) + ' ' + S.vUnit : '--') +
-                '  ·  ' + (G.isNum(ibs.currentA) ? fmtSigned(ibs.currentA, 1) + ' ' + S.aUnit : '--');
-            drawKvRow(cv, t, 844, 186, 676, S.ibsVoltCurr, vcStr);
-            drawKvRow(cv, t, 844, 248, 676, S.ibsTemp, G.isNum(ibs.tempC) ? Math.round(ibs.tempC) + ' °C' : '--');
+            let currPart = '--';
+            if (G.isNum(ibs.currentA)) {
+                const dir = ibs.currentA < -0.2 ? ' ' + S.ibsChg : (ibs.currentA > 0.2 ? ' ' + S.ibsDis : '');
+                currPart = fmtSigned(ibs.currentA, 1) + ' ' + S.aUnit + dir;
+            }
+            const vcStr = (G.isNum(ibs.voltageV) ? ibs.voltageV.toFixed(2) + ' ' + S.vUnit : '--') + '  ·  ' + currPart;
+            drawKvRow(cv, t, 844, 176, 676, S.ibsVoltCurr, vcStr);
+            drawKvRow(cv, t, 844, 226, 676, S.ibsTemp, G.isNum(ibs.tempC) ? Math.round(ibs.tempC) + ' °C' : '--');
             const crankStr = (G.isNum(ibs.crankLastV) ? ibs.crankLastV.toFixed(1) : '--') + ' / ' + (G.isNum(ibs.crankWorstV) ? ibs.crankWorstV.toFixed(1) : '--') + ' ' + S.vUnit;
             const crankCol = G.isNum(ibs.crankLastV) && ibs.crankLastV < 9.6 ? t.crit : t.text;
-            drawKvRow(cv, t, 844, 310, 676, S.ibsCrank, crankStr, crankCol);
+            drawKvRow(cv, t, 844, 276, 676, S.ibsCrank, crankStr, crankCol);
+            const fmtCtx = function (tp, km) {
+                const parts = [];
+                if (G.isNum(tp)) parts.push(fmtSigned(tp, 0) + '°C');
+                if (G.isNum(km)) parts.push(Math.round(km) + ' ' + S.km);
+                return parts.length ? parts.join(' ') : '--';
+            };
+            const ctxStr = fmtCtx(ibs.crankLastTempC, ibs.crankLastKm) + ' / ' + fmtCtx(ibs.crankWorstTempC, ibs.crankWorstKm);
+            drawKvRow(cv, t, 844, 326, 676, S.ibsCrankCtx, fitText(cv, ctxStr, 20, 440, { font: 'bold', literal: true }));
             const sleepHigh = G.isNum(ibs.sleepMa) && ibs.sleepMa > 50;
             const sleepCol = !G.isNum(ibs.sleepMa) ? t.dim : (sleepHigh ? t.crit : GO);
             const sleepStr = G.isNum(ibs.sleepMa) ? Math.round(ibs.sleepMa) + ' ' + S.ma : '--';
-            drawKvRow(cv, t, 844, 372, 676, S.ibsSleep, sleepStr, sleepCol);
+            drawKvRow(cv, t, 844, 376, 676, S.ibsSleep, sleepStr, sleepCol);
             if (G.isNum(ibs.sleepMa)) {
-                G.pill(cv, t, 844, 396, 178, 30, sleepHigh ? S.ibsHigh : S.ibsOk, { color: sleepCol, size: 16 });
+                G.pill(cv, t, 844, 398, 178, 30, sleepHigh ? S.ibsHigh : S.ibsOk, { color: sleepCol, size: 16 });
             }
 
             drawTolBar(cv, t, S.ibsTolNote);
@@ -767,7 +856,7 @@ mgu.run({
             G.pill(cv, t, 1372, 138, 156, 32, xdCalTxt, { color: xdCalCol, size: 15 });
 
             const wAbs = G.isNum(xd.wearDeltaDeg) ? Math.abs(xd.wearDeltaDeg) : null;
-            const wCol = wAbs === null ? t.dim : (wAbs > 3.0 ? t.crit : (wAbs > 2.0 ? t.warn : GO));
+            const wCol = wAbs === null ? t.dim : ((xd.calOk === false || wAbs > 12.0) ? t.crit : (wAbs > 7.0 ? t.warn : GO));
             drawKvRow(cv, t, 1008, 214, 516, S.xdWear, G.isNum(xd.wearDeltaDeg) ? fmtSigned(xd.wearDeltaDeg, 2) + '°' : '--', wCol);
             const angStr = (G.isNum(xd.curAngleDeg) ? xd.curAngleDeg.toFixed(1) + '°' : '--') + ' / ' + (G.isNum(xd.eolAngleDeg) ? xd.eolAngleDeg.toFixed(1) + '°' : '--');
             drawKvRow(cv, t, 1008, 266, 516, S.xdAngles, angStr);
@@ -1105,7 +1194,7 @@ mgu.run({
             cv.text(S.widgetRange + ': ' + rangeStr, x0, 182, 20, t.text, { font: 'bold', literal: true });
             cv.text(S.widgetBat + ': ' + socStr, x1, 182, 20, GO, { align: 'right', font: 'bold', literal: true });
             cv.text(S.widgetErr + ': ' + activeF, x0, 212, 18, activeF > 0 ? t.crit : t.dim, { font: 'bold', literal: true });
-            cv.text(S.widgetDpf + ': ' + dpfStr, x1, 212, 18, dpf && dpf.regenActive ? t.crit : (dpf && G.isNum(dpf.sootG) && dpf.sootG >= 20 ? t.warn : CYAN), { align: 'right', font: 'bold', literal: true });
+            cv.text(S.widgetDpf + ': ' + dpfStr, x1, 212, 18, dpf && dpf.regenActive ? t.crit : (dpf && G.isNum(dpf.sootG) && dpf.sootG >= DPF_SOOT_SOON_G ? t.warn : CYAN), { align: 'right', font: 'bold', literal: true });
             return cv.canvas;
         }
 
